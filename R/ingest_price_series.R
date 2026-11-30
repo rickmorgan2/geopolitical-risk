@@ -74,13 +74,6 @@ PRICE_FIRST_YR <- 2010L   # prices and the deflator cover every year in the parq
 
 # -- Helpers -------------------------------------------------------------------
 
-write_bronze <- function(df, table_name, con) {
-  df <- mutate(df, pull_ts = Sys.time())
-  dbExecute(con, "CREATE SCHEMA IF NOT EXISTS bronze")
-  dbWriteTable(con, DBI::Id(schema = "bronze", table = table_name), df, overwrite = TRUE)
-  message(sprintf("  [bronze.%s] %d rows written", table_name, nrow(df)))
-}
-
 # Parse "Average: Series A; Series B; Series C" -> c("Series A", "Series B", "Series C")
 parse_avg_series <- function(price_name) {
   if (!str_starts(price_name, "Average:")) return(price_name)

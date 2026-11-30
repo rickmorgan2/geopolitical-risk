@@ -1,8 +1,6 @@
 # transform_silver.R
 #
-# Silver-layer transforms: derived ratios computed from bronze tables.
-# All ratios described as "computed in silver layer" in the risk outline
-# are produced here, plus the new indicators from the gap analysis.
+# Silver-layer transforms: macro ratios derived from the WDI bronze table.
 #
 # -- Design --------------------------------------------------------------------
 #   Bronze: raw source data, one row per country-year-indicator (long format)
@@ -35,7 +33,7 @@
 #
 #   silver.fdi_trend_flags  — consecutive negative FDI years, warning flag
 #
-# Expects: `con` (DBI connection to georisk.duckdb) from run_pipeline.R
+# Expects: `con` and config.R (shared writers).
 
 library(DBI)
 library(dplyr)
@@ -45,15 +43,17 @@ library(stringr)
 
 if (!exists("con")) stop("No DB connection. Run via run_pipeline.R")
 
-# -- Helpers -------------------------------------------------------------------
+# Landlocked states (all 45; AND, LIE, SMR and VAT are not in the country
+# frame). Their liner shipping connectivity (LSCI) is missing by definition.
+LANDLOCKED_ISO3 <- c(
+  "AFG", "AND", "ARM", "AUT", "AZE", "BDI", "BFA", "BLR", "BOL", "BTN", "BWA",
+  "CAF", "CHE", "CZE", "ETH", "HUN", "KAZ", "KGZ", "LAO", "LIE", "LSO", "LUX",
+  "MDA", "MKD", "MLI", "MNG", "MWI", "NER", "NPL", "PRY", "RWA", "SMR", "SRB",
+  "SSD", "SVK", "SWZ", "TCD", "TJK", "TKM", "UGA", "UZB", "VAT", "XKX", "ZMB",
+  "ZWE"
+)
 
-write_silver <- function(df, table_name, con) {
-  df <- mutate(df, transform_ts = Sys.time())
-  dbExecute(con, "CREATE SCHEMA IF NOT EXISTS silver")
-  dbWriteTable(con, DBI::Id(schema = "silver", table = table_name),
-               df, overwrite = TRUE)
-  message(sprintf("  [silver.%s] %d rows written", table_name, nrow(df)))
-}
+# -- Helpers -------------------------------------------------------------------
 
 # Returns country_code + country_name from the authoritative frame.
 # Prefers the in-memory COUNTRY_FRAME set by run_pipeline.R; falls back to DB.
@@ -132,17 +132,11 @@ macro_derived <- wdi_wide |>
                               `NY.GDP.MKTP.CD` * 100,
     reer_index            = col_or_na(wdi_wide, "PX.REX.REER"),
 
-    # -- Coverage flags for dashboard display logic ----------------------------
+    # -- Coverage flags ---------------------------------------------------------
     # FALSE for advanced economies — WB external debt DB covers borrowing countries only
     debt_metrics_available = !is.na(debt_service_ratio),
-    # TRUE for landlocked countries — LSCI is definitionally NA, show "N/A" not blank
-    is_landlocked          = country_code %in% c(
-      "AFG", "AND", "ARM", "AZE", "BLR", "BDI", "BTN", "BOL", "BWA",
-      "BFA", "CAF", "TCD", "ETH", "HUN", "KAZ", "XKX", "KGZ", "LAO",
-      "LSO", "LIE", "LUX", "MKD", "MWI", "MLI", "MDA", "MNG", "NAM",
-      "NPL", "NER", "PRY", "RWA", "SMR", "SRB", "SVK", "SSD", "SWZ",
-      "TJK", "TZA", "TKM", "UGA", "UZB", "VAT", "ZMB", "ZWE"
-    )
+    # TRUE for landlocked countries — LSCI is missing by definition
+    is_landlocked          = country_code %in% LANDLOCKED_ISO3
   ) |>
   select(
     country_code, year,
@@ -151,7 +145,7 @@ macro_derived <- wdi_wide |>
     net_fdi_pct_gdp, net_portfolio_pct_gdp,
     credit_growth_accel, credit_growth_ma3,
     tariff_gap,
-    # key source columns retained to avoid re-joining in the dashboard
+    # key source columns retained so readers need no second join
     gdp_usd                 = `NY.GDP.MKTP.CD`,
     gdp_growth_pct          = `NY.GDP.MKTP.KD.ZG`,
     gdp_per_capita_const    = `NY.GDP.PCAP.KD`,
@@ -199,9 +193,9 @@ report_dropped(weo_iso, "IMF WEO (imf_weo_annual)")
 
 # Comtrade tables (use iso3c)
 ct_iso <- dbGetQuery(con,
-  "SELECT DISTINCT iso3c FROM bronze.comtrade_export_hhi"
+  "SELECT DISTINCT iso3c FROM bronze.comtrade_code_monthly"
 )$iso3c
-report_dropped(ct_iso, "Comtrade HHI (comtrade_export_hhi)")
+report_dropped(ct_iso, "Comtrade (comtrade_code_monthly)")
 
 ct_food_iso <- dbGetQuery(con,
   "SELECT DISTINCT iso3c FROM bronze.comtrade_food_net_trade"

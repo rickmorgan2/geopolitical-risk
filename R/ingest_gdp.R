@@ -1,10 +1,11 @@
 # ingest_gdp.R
 # ------------------------------------------------------------------------------
 # Bronze-layer ingestion of GDP data from local CSV files.
-# Not used in any Bayesian model -- context/normalization data for dashboard.
 #
 # -- Source --------------------------------------------------------------------
-#   CSV files at GDP_RAW_PATH (data/gdp_raw/)
+#   CSV files in GDP_RAW_DIR (data/gdp_raw/), keyed by Gleditsch-Ward code and
+#   holding WDI series. The same series also arrive through ingest_worldbank.R;
+#   this table keeps the local copy.
 #   Key: gwcode -> joined to bronze.country_frame for iso3c
 #
 # -- Columns -------------------------------------------------------------------
@@ -17,7 +18,7 @@
 #   bronze.gdp_annual   iso3c, year, gdp_const_usd, gdp_growth_pct,
 #                       gdp_per_capita_const_usd, gdp_per_capita_growth_pct
 #
-# Expects: `con` from run_pipeline.R
+# Expects: `con` and config.R values (GDP_RAW_DIR, MACRO_START_YR).
 # ------------------------------------------------------------------------------
 
 library(DBI)
@@ -26,36 +27,22 @@ library(readr)
 library(purrr)
 
 if (!exists("con")) stop("No DB connection. Run via run_pipeline.R")
+if (!exists("GDP_RAW_DIR"))    GDP_RAW_DIR    <- "data/gdp_raw"
+if (!exists("MACRO_START_YR")) MACRO_START_YR <- 2010L
 
-GDP_RAW_PATH <- "data/gdp_raw"
+message("--- GDP: loading from ", GDP_RAW_DIR, " ---")
 
-write_bronze <- function(df, table_name, con) {
-  df <- mutate(df, pull_ts = Sys.time())
-  dbExecute(con, "CREATE SCHEMA IF NOT EXISTS bronze")
-  dbWriteTable(con, DBI::Id(schema = "bronze", table = table_name),
-               df, overwrite = TRUE)
-  message(sprintf("  [bronze.%s] %d rows written", table_name, nrow(df)))
-}
+gdp_files <- list.files(GDP_RAW_DIR, pattern = "\\.csv$", full.names = TRUE, recursive = TRUE)
+if (length(gdp_files) == 0) stop("No CSV files found in GDP_RAW_DIR: ", GDP_RAW_DIR)
 
-message("--- GDP: loading from ", GDP_RAW_PATH, " ---")
+country_frame <- dbGetQuery(con, "SELECT gwcode, iso3c FROM bronze.country_frame") |>
+  as_tibble() |>
+  mutate(gwcode = as.integer(gwcode)) |>
+  distinct(gwcode, .keep_all = TRUE)
 
-gdp_files <- list.files(GDP_RAW_PATH, pattern = "\\.csv$",
-                        full.names = TRUE, recursive = TRUE)
-
-if (length(gdp_files) == 0)
-  stop("No CSV files found in GDP_RAW_PATH: ", GDP_RAW_PATH)
-
-country_frame <- dbGetQuery(con,
-  "SELECT gwcode, iso3c FROM bronze.country_frame"
-) |> as_tibble() |>
-  mutate(gwcode = as.integer(gwcode))
-
-gdp_raw <- read_csv(
-  gdp_files, col_types = cols(.default = "d"), show_col_types = FALSE
-  ) |>
-  mutate(gwcode = as.integer(gwcode),
-         year   = as.integer(year)) |> 
-  filter(year >= START_YR) 
+gdp_raw <- read_csv(gdp_files, col_types = cols(.default = "d"), show_col_types = FALSE) |>
+  mutate(gwcode = as.integer(gwcode), year = as.integer(year)) |>
+  filter(year >= MACRO_START_YR)
 
 gdp_annual <- gdp_raw |>
   inner_join(country_frame, by = "gwcode") |>
@@ -68,7 +55,6 @@ gdp_annual <- gdp_raw |>
     gdp_per_capita_growth_pct = NY.GDP.PCAP.KD.ZG
   ) |>
   arrange(iso3c, year)
-
 
 write_bronze(gdp_annual, "gdp_annual", con)
 

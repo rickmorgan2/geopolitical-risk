@@ -1,8 +1,7 @@
 # ingest_wto.R
 #
-# Bronze-layer ingestion for WTO tariff and institutional risk data.
-# Designed for a country-focused risk dashboard: every observation
-# supports two views of the user-selected country:
+# Bronze-layer ingestion for WTO tariff and institutional data. Every table
+# supports two views of a country:
 #
 #   VIEW 1 — Country as IMPORTER  (inbound escalation risk)
 #     Gap = Bound avg − MFN applied avg, by MTN product group
@@ -24,8 +23,9 @@
 #
 #   B. WTO Tariff Profiles — Individual country Excel files
 #      URL: same stable ZIP (TariffProfiles_E.zip)
-#      Filename convention: {WTO_2letter_code}_E.xlsx  (e.g. IN_E.xlsx)
-#      Sheet: "English"  — fixed 63-row layout, verified against WTP 2025
+#      File names: {WTO 2-letter code}_E.xlsx up to WTP 2025 (e.g. IN_E.xlsx),
+#      WTP26_E{nnn}_{ISO3}.xlsx from WTP 2026 (e.g. WTP26_E145_USA.xlsx)
+#      Sheet: "English"  — fixed 63-row layout, verified against WTP 2025 and 2026
 #
 #      PART A.2  rows 25–46  (22 MTN product groups, VIEW 1)
 #        Col C: bound_avg        Col D: bound_duty_free_pct
@@ -56,16 +56,16 @@
 # -- Country identifier note ---------------------------------------------------
 #   Summary files carry WTO numeric ISO codes (e.g. "008" = Albania).
 #   Country profile filenames use WTO 2-letter codes (e.g. "IN" = India).
-#   Both are mapped to ISO3 alpha in the silver transform via a join against
-#   bronze.wb_countries_raw (built in ingest_worldbank.R).
+#   Both are mapped to iso3c here, through bronze.country_frame (iso3n and
+#   iso2c) plus the exceptions below; unresolved codes are listed and dropped.
 #   Country name is extracted from row 1 of each profile file as a fallback.
 #
 # -- Refresh cadence -----------------------------------------------------------
 #   WTO Tariff Profiles: annual release ~July. "daily_update" URLs always
-#   serve the current edition. ZIPs cached locally for 30 days.
-#   Delete data/raw/TariffProfiles*.zip to force a fresh download.
+#   serve the current edition. ZIPs cached in WTO_RAW_DIR for 30 days; delete
+#   them to force a fresh download.
 #
-# Expects: `con` (DBI connection to georisk.duckdb) from run_pipeline.R
+# Expects: `con` and config.R values (WTO_RAW_DIR).
 
 library(httr2)
 library(readxl)
@@ -111,7 +111,8 @@ valid_iso3c <- COUNTRY_FRAME$iso3c
 
 # -- Config --------------------------------------------------------------------
 
-RAW_DIR    <- "data/raw_wto"
+if (!exists("WTO_RAW_DIR")) WTO_RAW_DIR <- "data/raw_wto"
+RAW_DIR    <- WTO_RAW_DIR
 CACHE_DAYS <- 30
 
 WTO_SUMMARY_URL  <- paste0(
@@ -126,14 +127,6 @@ WTO_PROFILES_URL <- paste0(
 dir.create(RAW_DIR, recursive = TRUE, showWarnings = FALSE)
 
 # -- Helpers -------------------------------------------------------------------
-
-write_bronze <- function(df, table_name, con) {
-  df <- mutate(df, pull_ts = Sys.time())
-  dbExecute(con, "CREATE SCHEMA IF NOT EXISTS bronze")
-  dbWriteTable(con, DBI::Id(schema = "bronze", table = table_name),
-               df, overwrite = TRUE)
-  message(sprintf("  [bronze.%s] %d rows written", table_name, nrow(df)))
-}
 
 cached_download <- function(url, destfile) {
   needs_dl <- !file.exists(destfile) ||
@@ -246,8 +239,11 @@ write_bronze(tariff_summary, "wto_tariff_summary", con)
 
 # -- B. Individual country profiles -------------------------------------------
 #
-# Layout is fixed across all ~170 country files (verified WTP 2025 edition).
-# Sheet: "English". File naming: {WTO_2letter_code}_E.xlsx
+# Layout is fixed across all ~150 country files (verified for the WTP 2025 and
+# 2026 editions). Sheet: "English". File names changed in WTP 2026:
+#   WTP 2025 and earlier  {WTO 2-letter code}_E.xlsx     e.g. IN_E.xlsx
+#   WTP 2026              WTP26_E{nnn}_{ISO3}.xlsx       e.g. WTP26_E145_USA.xlsx
+# Both are read; wto_code keeps the code from the file name.
 # All row references below are 1-indexed (as read by read_excel).
 #
 # PART A.2 — product groups (rows 25–46, cols A–J)
@@ -262,15 +258,19 @@ message("--- WTO Tariff Profiles: individual country files ---")
 
 profiles_zip  <- cached_download(WTO_PROFILES_URL,
                                  file.path(RAW_DIR, "TariffProfiles_E.zip"))
+PROFILE_NAME_RE <- "^(WTP\\d+_E\\d+_([A-Z]{3})|([A-Z]{2})_E)\\.xlsx?$"
 profile_xlsx  <- unzip_to_temp(profiles_zip) |>
-  keep(\(f) str_detect(f, regex("_e\\.xlsx?$", ignore_case = TRUE)))
+  keep(\(f) str_detect(basename(f), PROFILE_NAME_RE))
 
 message(sprintf("  Parsing %d country files...", length(profile_xlsx)))
+if (length(profile_xlsx) == 0)
+  stop("No country profile files matched the expected names; check the ZIP's naming")
 
 parse_country_profile <- function(filepath) {
-  # WTO 2-letter code from filename (e.g. "IN_E.xlsx" -> "IN")
-  wto2 <- str_extract(basename(filepath), "^[A-Z]{2}")
-  if (is.na(wto2)) return(NULL)
+  # Country code from the file name: ISO3 (WTP 2026) or WTO 2-letter (earlier)
+  m <- str_match(basename(filepath), PROFILE_NAME_RE)
+  wto_code <- coalesce(m[, 3], m[, 4])
+  if (is.na(wto_code)) return(NULL)
 
   raw <- tryCatch(
     suppressMessages(
@@ -298,14 +298,14 @@ parse_country_profile <- function(filepath) {
       "import_share_pct"
     )) |>
     mutate(
-      wto2_code    = wto2,
+      wto_code     = wto_code,
       country_name = country_name,
       mtn_group    = str_trim(as.character(mtn_group)),
       across(c(bound_avg:import_share_pct), to_num),
       bound_applied_gap = bound_avg - applied_avg   # core escalation metric
     ) |>
     filter(!is.na(mtn_group), str_length(mtn_group) > 0) |>
-    select(wto2_code, country_name, mtn_group, everything())
+    select(wto_code, country_name, mtn_group, everything())
 
   # -- PART B: export partners (ag rows 53–57, non-ag rows 59–63) -------------
   # 5 partners per product scope. Partner name includes rank prefix ("1. EU").
@@ -323,7 +323,7 @@ parse_country_profile <- function(filepath) {
         "duty_free_imports_pct"     # % of imports entering duty-free
       )) |>
       mutate(
-        wto2_code     = wto2,
+        wto_code      = wto_code,
         country_name  = country_name,
         product_scope = product_scope,
         # strip rank number: "1. European Union" -> "European Union"
@@ -331,7 +331,7 @@ parse_country_profile <- function(filepath) {
         across(c(year:duty_free_imports_pct), to_num)
       ) |>
       filter(!is.na(partner_name), str_length(partner_name) > 0) |>
-      select(wto2_code, country_name, product_scope, partner_name, everything(),
+      select(wto_code, country_name, product_scope, partner_name, everything(),
              -rank_partner_raw)
   }
 
@@ -347,25 +347,27 @@ parsed          <- map(profile_xlsx, parse_country_profile) |> compact()
 tariff_sectors  <- map(parsed, "sectors")  |> compact() |> bind_rows()
 export_partners <- map(parsed, "partners") |> compact() |> bind_rows()
 
-# Resolve wto2_code -> iso3c via iso2c; exceptions for non-sovereign/aggregate codes
+# Resolve wto_code -> iso3c: ISO3 codes (WTP 2026) must be in the frame;
+# 2-letter codes go through iso2c, with exceptions for non-sovereign/aggregates
 add_iso3c_wto2 <- function(df, label) {
   df <- df |>
     mutate(
-      iso3c = coalesce(
-        iso2c_lookup[wto2_code],      # primary: ISO2 match
-        WTO2_EXCEPTIONS[wto2_code]    # exception overrides
+      iso3c = case_when(
+        nchar(wto_code) == 3 ~ if_else(wto_code %in% valid_iso3c, wto_code, NA_character_),
+        TRUE ~ coalesce(unname(iso2c_lookup[wto_code]),      # primary: ISO2 match
+                        unname(WTO2_EXCEPTIONS[wto_code]))   # exception overrides
       )
     )
   unresolved <- df |>
     filter(is.na(iso3c)) |>
-    distinct(wto2_code) |>
+    distinct(wto_code) |>
     pull()
   if (length(unresolved) > 0)
     message(sprintf("  [%s] %d code(s) unresolved (dropped): %s",
                     label, length(unresolved), paste(sort(unresolved), collapse = ", ")))
   df |>
     filter(!is.na(iso3c)) |>
-    relocate(iso3c, .after = wto2_code)
+    relocate(iso3c, .after = wto_code)
 }
 
 tariff_sectors  <- add_iso3c_wto2(tariff_sectors,  "WTO tariff_sectors")
@@ -375,7 +377,8 @@ write_bronze(tariff_sectors,  "wto_tariff_sectors",  con)
 write_bronze(export_partners, "wto_export_partners", con)
 
 # -- C. MPIA Void Indicator ----------------------------------------------------
-# Last verified: January 2025. EU expanded to 27 individual ISO-3 member codes.
+# Hand-kept list, last verified January 2025: check it against the WTO page in
+# the header before relying on it. EU expanded to 27 individual ISO-3 codes.
 
 message("--- WTO MPIA: void indicator ---")
 
@@ -407,7 +410,7 @@ message("--- WTO ingest complete ---")
 message(sprintf("  Summary rows:       %d (%d countries × 3 scopes)",
                 nrow(tariff_summary), nrow(tariff_summary) / 3))
 message(sprintf("  Sector rows (V1):   %d across %d countries",
-                nrow(tariff_sectors), n_distinct(tariff_sectors$wto2_code)))
+                nrow(tariff_sectors), n_distinct(tariff_sectors$wto_code)))
 message(sprintf("  Partner rows (V2):  %d across %d countries",
-                nrow(export_partners), n_distinct(export_partners$wto2_code)))
+                nrow(export_partners), n_distinct(export_partners$wto_code)))
 message(sprintf("  MPIA members:       %d (%d EU)", nrow(mpia_raw), length(MPIA_EU)))

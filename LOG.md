@@ -4,9 +4,261 @@ Dated entries, newest first. Decisions live in DECISIONS.md; this file records w
 
 ---
 
+## 2026-11-30
+
+### Pipeline-only scope: cleanup, fixes, monthly Comtrade tables, unit-value index; live database rebuilt (uncommitted; D-040, D-042)
+
+**Task:** the owner narrowed the repo to the bronze → silver pipeline ("your goal is to create an efficient bronze to silver data pipeline"). The asks: move unused scripts to archive and check the rest work as planned; keep all non-Comtrade sources; build the annual Comtrade tables plus monthly versions; add a unit-value index for all kilogram subcategories; update the live database. Later the owner limited HHIs (D-042).
+
+**What changed**
+- **Archived** to `archive/2026-11-30_pipeline_cleanup/`, repo paths kept: `R/models/` (with its `archive/` and the 6 GB brms `cache/`), `compute_context_layer.R`, `compute_tiers.R`, `compute_changes.R`, `compute_narratives.R`, `compute_silver_comtrade_3monrollsum.R`, `view_table.R`, and the old `R/archive/` (58 files). The owner moved `shiny/` to `archive/shiny/`.
+- **New files:** `R/pipeline_helpers.R` (writers, `_sql` versions, `drop_tables()`; sourced by `config.R`), `R/unit_value_index.R`; tests `test-unit-value-index.R`, `test-pipeline-rules.R`, `test-comtrade-bronze-silver.R` (end to end on a made-up parquet).
+- **`config.R`:** loses the model, tier and narrative settings; gains GDP, WTO and USGS paths, `MACRO_START_YR`, `USGS_MCS_EDITIONS` and the `UV_*` settings.
+- **`run_pipeline.R`:** bronze → silver end to end. Flags `RUN_SOURCES`, `RUN_PRICES`, `RUN_COMTRADE`, `RUN_SILVER`; `PIPELINE_DB` runs against a copy; a failed step is reported and the run continues.
+- **Bugs fixed:**
+
+  | Where | Bug | Evidence |
+  |---|---|---|
+  | `ingest_imf.R`, `ingest_worldbank.R` | Reset the global `START_YR` to 2010 | Code |
+  | `transform_silver.R` | Landlocked list had NAM and TZA, missed AUT, CHE, CZE | NAM and TZA have 12 years of LSCI |
+  | `ingest_usgs.R` | ScienceBase listing capped at 20 children | MCS 2022–2024 loaded 3–7 minerals; now 26–28 |
+  | `ingest_usgs.R` | Platinum-group metals were palladium only | ZAF 2023 74,900 kg; now platinum + palladium (ZAF 2024: 208,600 kg) |
+  | `ingest_usgs.R` | Titanium mixed concentrates and sponge; copper refinery vs mine output; MCS 2026 rounded duplicates; tantalum never matched | Measure rules in `MINERAL_KEYS` |
+  | `ingest_usgs.R` | "United States" written with a non-breaking space | 14 US rows dropped |
+  | `ingest_usgs.R` | Wrong unit labels: titanium MCS 2025, chromium MCS 2023–24 | Values agree across editions |
+  | `ingest_imf.R` | Curaçao let through; projections unflagged; empty `imf_ifs_monthly` placeholder | Now `is_projection`; placeholder dropped |
+  | `ingest_wto.R` | WTP 2026 renamed the country files | `WTP26_E145_USA.xlsx` |
+  | `ingest_population.R` | Census API outages | 2010, 2012, 2023 missing; now retries and keeps old rows |
+  | silver Comtrade | Future months zero-filled | 10,380 rows for 2026, now 7,685 |
+  | silver Comtrade | Annual HHI repeated every month; HHI on 0–10,000; windows counted rows; basket price mixed units; unpriced weight counted as zero | Supplier HHI now 12 distinct values per country-year |
+  | silver Comtrade | Hong Kong included, not in the country frame | US$91bn of food imports |
+  | `ingest_comtrade.R` | `cmd_meta.critical_mineral` forced to 0 | Code |
+
+- **Bronze Comtrade:** a code-month base table (4,972,379 rows, from 2013); monthly versions of the annual tables; `comtrade_d4_bilateral` renamed `comtrade_bilateral_imports`; a partner-concentration table, now food and fertilizer imports only (48,462 rows). The annual tables reproduce the previous build exactly (same counts and totals).
+- **Silver:** reads bronze only. New `comtrade_unit_value_index_monthly` (778,772 rows, 20 subcategories) and `comtrade_anomalies_monthly` (237,086). Dropped: the d2/d3 tables, `monthly_disruption_*`, `bilateral_category_shares`.
+- **Unit-value index:** annual-overlap method; kilograms from net weight (before 2017, 50–76% of self-reported rows lack a quantity while 79–94% carry a net weight; where both exist the median ratio is 1). 96.5% of import and 93.5% of export basket-months have a value. Median gap to the annual chained benchmark: 0.052 (2019), 0.064 (2024).
+- **HHIs limited (D-042):** dropped `comtrade_cereal_hhi` and `comtrade_export_hhi` with their monthly versions; `commodity_hhi` out of the group tables; partner HHIs out of the export group tables and the manufactured-goods tables.
+- **Live database:** run on a copy, verified, compacted with `COPY FROM DATABASE` (884 → 454 MB; 686 → 413 MB after D-042), swapped in. Now 64 tables (37 bronze, 11 silver, 16 gold untouched), 413 MB (was 173). Backups: `data/georisk_backup_2026-11-30.duckdb` (before the cleanup) and `data/georisk_backup_2026-11-30_pre_hhi.duckdb`.
+- **Checks on real data:** December's 12-month figures equal the calendar year to 1e-15; no rows after a country's last month. Tests: 283 expectations, 0 failures.
+- **Docs:** CLAUDE.md and README describe only the pipeline. The README introduction was trimmed, including the owner's note on building the project with Claude.
+
+**Why / decisions**
+- **Scope (D-040):** archive the models (owner's choice); keep the anomaly measures under neutral names (owner's choice); in the guide, remove D1–D4 and model mentions but keep the D-0xx references; Comtrade's estimated quantities count in the index (owner's choice).
+- **Method change, not yet reviewed by the owner:** the chained index in the approved plan was replaced, on evidence (What failed).
+- **Partner HHIs are computed country by country from the parquet.** Storing partner-level monthly rows would take 17.7 million rows.
+- **The annual bronze tables were kept** as the monthly tables' companions.
+
+**What failed**
+- **The plan's chained monthly index drifted.** Across 2,066 import baskets its median gap to the annual benchmark was 0.52 log points, 45% off by more than a factor of 2; Ukraine's cereal imports read 18.8 in 2020 and 307 in 2024.
+- **The first annual-overlap version also drifted** (gap 0.17–0.25): the base was a median but the link was the mean of the monthly levels. Geometric-mean levels for both fixed it.
+- **Lifting the USGS 20-item cap** made the 2025 file selection pick a vermiculite statistics file; the world-data file is now picked by name.
+- **Editing `R/unit_value_index.R` while a background run sourced it** left a mixed run that had to be stopped and redone.
+- **`python` from Git Bash** hung on the Windows Store stub.
+- **DuckDB reserved words:** `level`, `months`, `groups`, `by` can't be aliases.
+- **After D-042, `transform_silver.R` failed:** its country check still read `comtrade_export_hhi`. The end-to-end test doesn't run that script.
+
+**Open threads**
+- **Commit (owner):** every R, test and doc change in `git status`, including the archive deletions and the five new files. `docs/` is local only.
+- **Owner review:** the index method change and net-weight kilograms (D-040).
+- **Top-ten profiles:** entry below.
+- **Data threads:**
+  - wood codes disagree between the two files (4402, 4403, 4407 inactive in the code file, active in the crosswalk);
+  - cashews (080130) aren't tracked: HS2012 split the code into 080131 and 080132;
+  - World totals downloaded but not loaded (D-014); provisional recent months (D-013); estimated quantities in the price step's unit values (D-015); CIF/FOB by reporter (D-016); HS concordance (D-017); HS 2710 in the energy basket;
+  - the Morgan–Reinhardt 3-month smoothing; the USGS and Kimberley price checks (D-029); the hand-kept MPIA list; the GDP files' origin.
+- **Before any sale (D-037):** IMF permission, Pink Sheet terms, ViEWS terms, the IMF series from the IMF instead of FRED.
+- **Backups:** the owner may delete `data/georisk_backup_2026-11-30*.duckdb`.
+- **Housekeeping:** the `fix/comtrade-download` branches can be deleted.
+- **Moved out of this repo (D-040):** the design doc review and its Claude Docs copy; the dashboard rethink, scenario tool, Shiny data copy and gold rerun; manufactured-goods features, narratives, the ViEWS backcast request and the country-month panel.
+
+**Notes for picking this up**
+- **Run times:** a full run takes about 32 minutes (sources about 6 including USGS downloads, prices 4, Comtrade bronze 1–1.5, silver about 10). `PIPELINE_DB` plus a compacting copy is the safe way to update the live file.
+- **Rscript processes 26592 and 21064** were running before this session and aren't ours.
+- **Test scripts and logs** are in the scratchpad, which isn't durable.
+
+### Top-ten import and export profiles: design and test calls (no repo changes; D-041, D-042)
+
+**Task:** track each country's own main imports and exports monthly with every partner, including countries that don't report.
+
+**What changed**
+- **Owner's choices:** four-digit headings; top ten per flow; profile fixed and reviewed yearly; every partner.
+- **Non-reporters:** 52–81 countries a year have no monthly reports; 51 have none at all in 2022–2025.
+- **Six API calls, none recorded in the manifests:**
+
+  | Call | Result |
+  |---|---|
+  | All reporters vs Bangladesh, 2023, `AG4` | Accepted (comtradr lacks the code; it is swapped in after the request is built). 34,455 rows |
+  | Germany, monthly 2024, every partner, 10 headings | 23,473 rows |
+  | Netherlands' own reports, 2022–2024, `AG4` | 7,358 rows. Top ten: 29.7% of exports, 32.6% of imports |
+  | All reporters vs the Netherlands, 2023, `AG4` | **Hit the 100,000-row cap**: such calls must be split |
+  | Netherlands, monthly 2024, every partner, 12 codes + total | 31,549 rows |
+
+- **The Netherlands:** its own and its partners' top tens share 7 export and 8 import headings.
+- **Bangladesh from partner reports:** top five exports all garments, 56.5% of exports; top five imports only 22.9% of imports.
+
+**Open threads**
+- **Decisions:** the profile window (2022–2024 proposed); whether chapter 99 and gold can rank; the download order relative to the main refresh.
+- **Then:** Step 1 profiles (about 150–200 calls, partner-side calls split by flow) → owner reviews the list → Step 2 monthly series (about 2,500 calls) → Step 3 build, with the top-ten partner and basket HHIs (D-042).
+
+### Indicator guide: raw data and processed indicators (`docs/` is gitignored; D-040)
+
+**What changed**
+- **Drafted 2026-11-29** at the owner's request ("just the raw data and processed indicators"): `docs/indicator_guide.md` and its HTML preview, with a commodity appendix of all 224 codes.
+- **Updated 2026-11-30:** D1–D4 and model mentions removed, D-0xx references kept; the new tables, the index and the HHI scope added; 9 known issues remain.
+- **A correction:** food unit values are in kilograms except live animals; their problem is the mix of goods, not the units.
+
+**Notes for picking this up**
+- **HS 1512** as stored is sunflower plus safflower oil: cottonseed oil is subtracted as its child code. Safflower can't be separated at six digits.
+
+## 2026-11-27
+
+### Build fix: integer months; full rebuild with the extension codes (uncommitted; D-027, D-032)
+
+**Task:** finish the build steps that `run_comtrade_update.R` starts once downloads are complete. They stopped in the price step after day 5.
+
+**What changed**
+- **The bug:** the build wrote `mon` as double and the price step writes it as int32.
+  - Day 5's incremental build rewrote 16,505 files and left 589 enriched int32 files from Nov 23: all of 2010–2012, plus 5–8 country-years a year.
+  - The price step's `open_dataset(COMTRADE_PARQUET, unify_schemas = TRUE)` stopped with "Field mon has incompatible types". It stops before writing, so nothing was lost.
+- **`R/ingest_comtrade_build.R`:**
+  - `build_read_csv()` reads `yr` and `mon` as integers.
+  - `build_write()`, the single write point for steps 2 and 4, casts both to integer before writing.
+- **Tests:** two cases in `tests/testthat/test-comtrade-build.R`, with helpers `mon_types()` and `rewrite_partition()`.
+  - An incremental build next to an enriched int32 partition.
+  - A forced build over mirror-only partitions stored as double.
+  - Each fails on the code it guards against with tonight's error. The suite: 52 tests, 227 expectations, 0 failures (223 on Nov 23).
+- **Runs** (UTC; no API calls after day 5):
+
+  | Run | Result |
+  |---|---|
+  | Day 5 with automatic build, 22:28–00:07 | Build done (1,472 country-years rebuilt); price step failed "int32 vs double"; R exit 1 |
+  | Full rebuild 1, after the read fix, 00:21–00:40 | Build done; price step failed "double vs int32" |
+  | Full rebuild 2, after the write fix, 00:53–01:26 | Exit 0: build 18.7 min, then enrichment, bronze, silver |
+
+- **Result:**
+
+  | Check | Nov 23 rebuild | Nov 27 rebuild |
+  |---|---|---|
+  | Parquet rows / partitions | 33,698,179 / 2,939 | 50,062,180 / 2,939 |
+  | Files | — | One per partition, all int32 `mon`, 30 columns |
+  | Build rows / mirrored rows | — | 44,149,235 / 5,912,945 (26,624 country-month flows mirrored) |
+  | Rows with a price | — | 81–82% every year, 2010–2026 |
+  | Enrichment, USA 2024 | — | price 80.5%, quantity 77.6%, deflated 100% |
+
+  - **Extension codes:** 53 of 55 are in the parquet, about 0.9–1.2 million self-reported rows a year from 2013. The missing two are the retired 3002 and 3004. 8806 (drones) starts in 2021, since the code exists only from HS2022.
+  - **Bronze:** rewritten. `cmd_meta` 224 codes; `comtrade_mirror_share` 48,488 rows (37.6% of months have mirror data); `comtrade_d4_bilateral` 182,547; `comtrade_manufactured_trade` 13,890 (172 countries).
+  - **Silver:** rewritten, 173 countries, 2015–2026; `monthly_disruption_d2` and `_d3` 24,912 rows each. The bronze view reads 32,424,989 rows (2015 on, commodities only); silver reads 37,593,726 (2013 on, for burn-in).
+  - **Live database:** reflects D-032 and the retired codes.
+
+**Why / decisions**
+- **The fix is at the writer, not the reader.** Reading with an explicit schema with `mon` as int32 worked in a read-only test (50,024,610 rows, matching DuckDB). But it takes its columns from one file, so a column a later build adds could be dropped silently.
+- **The cast sits in `build_write()`.** That covers both steps and also repairs mixed files already on disk.
+- **A full rebuild was needed:** an incremental build skips every partition that is newer than its CSV.
+
+**What failed**
+- **The read-side fix alone.** Step 4 reads existing partitions with DuckDB's `union_by_name`, which widened the leftover double mirror-only files and the new int32 rows to double. All 1,237 partitions step 4 rewrote came out double again.
+- **The task's "exit code 0."** My wrapper's final `echo` set the exit code. R's own exit is on the log line before it.
+- **Running R from Git Bash:**
+  - A heredoc to `Rscript -` mangled `"\\."` in a regex, so scripts with backslashes went into scratchpad files.
+  - `Rscript -e` with a `|` printed nothing.
+  - `nulls` is a reserved word in DuckDB, so it can't be a column alias.
+
+**Open threads**
+- **Commit (owner):**
+  - Uncommitted: `R/ingest_comtrade_build.R`, `tests/testthat/test-comtrade-build.R`, and this close-up's edits to LOG.md, DECISIONS.md and CLAUDE.md.
+  - `docs/` is gitignored, so the design doc lives only on this machine. Tracking `docs/design_doc.md` is the owner's call.
+- **Design doc review (owner):** the gate for all modeling, now `docs/design_doc.md`. Its open questions:
+  - the go/no-go threshold;
+  - food inflation and currency depreciation in the shock part;
+  - D-035 adoption, and which data for its demand route;
+  - the app's form (D-039).
+- **Claude Docs copy:** superseded at rev 85. A "moved" note at its top was offered and awaits the owner.
+- **Dashboard rethink (owner, D-039):**
+  - The scenario tool is a pending project. The plan doc is on hold and the prototype is in `archive/scenario/`.
+  - Name and domain are deferred (owner, Nov 27).
+- **Dashboard copy and gold:**
+  - `shiny/data/georisk.duckdb` hasn't been refreshed: it still has the WGI table and old tiers, and none of this run.
+  - Gold and the models were not rerun, so gold predates this silver.
+- **Before any sale (D-037):**
+  - IMF permission;
+  - Pink Sheet terms;
+  - ViEWS written terms;
+  - the IMF series from the IMF instead of FRED.
+- **Manufactured features** (arms-import surges, chip-supplier dependence) wait for the design-doc review.
+- **Still to do (D-029):** the USGS and Kimberley price checks.
+- **Forecast plan:**
+  - the UCDP Candidate and ViEWS refresh routines, and the country-month panel;
+  - V-Dem is deferred (D-026);
+  - the owner to ask the ViEWS team for pre-2021 forecasts and 2016–2021 backcasts.
+- **Remediation:**
+  - Phase 3 silver fixes not started; the silver just rebuilt still has those defects.
+  - The 3-month-smoothing script waits for the Phase 3 decision.
+  - Other phases are re-planned (D-030).
+  - `fix/comtrade-download` is merged; the local and remote branches still exist and can be deleted.
+- **Narratives:** 2 of 835 stored narratives mention governance in passing.
+
+**Notes for picking this up**
+- **Run time:** a full rebuild (`FORCE_UPDATE <- TRUE`, then `source("run_comtrade_update.R")` once downloads are complete) takes about 34 minutes through silver. It makes no API calls.
+- **Many files per partition:** after the build, mirror partitions held up to 57 files each. The price step rewrites them to one per partition. The likely cause is arrow's open-file limit (step 4 writes 1,237 partitions at once), but it wasn't checked.
+
+### Extension download days 4 and 5: complete (no repo changes; D-027)
+
+**Task:** finish the extension-code download.
+
+**What changed**
+- **Day 4:** Nov 26, 03:26–05:26 UTC, exit 0. 495 calls: 350 with data, 145 with none, 0 errors.
+- **Day 5:** started 22:28 UTC Nov 27. 460 calls: 249 with data, 211 with none, 0 errors. Then the build steps ran (entry above).
+
+  | Extension manifest | Nov 23 | Nov 24 | Nov 25 | Nov 26 | Nov 27 | Total |
+  |---|---|---|---|---|---|---|
+  | Calls | 478 | 495 | 495 | 495 | 460 | 2,423 |
+  | With data | 303 | 340 | 311 | 350 | 249 | 1,553 |
+  | No data | 175 | 154 | 184 | 145 | 211 | 869 |
+  | Errors outstanding | 0 | 0 | 0 | 0 | 0 | 0 |
+
+- 2,422 of 2,422 country-years are done (173 countries, 2013–2026). The update script prints "Nothing: downloads complete."
+
+**Open threads**
+- In the entry above.
+
+### Design doc moved to `docs/design_doc.md`; scenario tool kept as a pending project (docs/ is gitignored; D-019, D-024, D-039)
+
+**Task:** the owner asked: "Keep the scenario-tool as a pending project... please update the design doc. Punting on a domain right now, use the ViEWS data as needed, fair use. I'd like the design doc to be a md file saved to docs and previewed in the browser."
+
+**What changed**
+- **New files:**
+  - `docs/design_doc.md` (33.5 KB), converted from Claude Docs rev 85;
+  - `docs/figures/design_architecture.svg` and `design_rollout.svg`, static versions of the two embedded diagrams. The rollout figure marks finished work with ✓ and lists "Scenarios (pending)".
+  - `docs/design_doc.html`, the preview, rendered by pandoc with `docs/preview_head.html` (gray page, white panel, light only).
+- **Content:**
+  - A new section, "Keeping the scenario tool possible", in two parts:
+    - needed for the headline either way: a separable shock part, the Shapley channel split, external shocks only;
+    - needed only if the tool goes ahead: about 400 draws per release, buffers as a function, commodity shocks through basket weights, horizons 3/6/12/24.
+  - "What users get" is now split into "settled, whatever form the app takes" and a candidate-features table with a "Needed for" column.
+  - The commodity table has a Status column.
+  - ViEWS is "used as needed under fair use," with a new risk row for it.
+  - New open questions: the app's form; name and domain deferred.
+  - The overfitting row now cites the July 2024 hold-out (D-022).
+- **Stale facts corrected:**
+  - 66 codes still described as unused (they were switched on Nov 23);
+  - pharmaceuticals, now retired;
+  - semiconductors, now manufactured goods (D-032);
+  - the held-out period, which the doc gave inconsistently;
+  - British spellings.
+- The Claude Docs copy (https://claude.ai/artifact/NENMJC2hgoaRMhU16RCQP1) is superseded and no longer edited.
+
+**What failed**
+- **Claude Docs `read`** is refused without `kind` (`view`, `search` or `history`).
+- **Edge drew unchecked task-list boxes as dark squares** until the style set `color-scheme: light`.
+- **A full-page screenshot** (1300×15452) was unreadable, so clips by CSS selector were used. The DevTools screenshot script needs an absolute output path.
+- **Pandoc's `--mathjax`** is deprecated; use `--math-method=mathjax`.
+
+**Open threads**
+- In the entry at the top of this date.
+
 ## 2026-11-25
 
-### Dashboard: licensing review, scenario-tool plan and prototype, then archived (uncommitted; D-019, D-033, D-035, D-036, D-037, D-038, D-039)
+### Dashboard: licensing review, scenario-tool plan and prototype, then archived (committed in 0dfabbf; D-019, D-033, D-035, D-036, D-037, D-038, D-039)
 
 **Task:** plan the dashboard as a self-hosted product, check whether the data allow it, and build a first version. The owner then asked to archive the build and rethink the dashboard.
 

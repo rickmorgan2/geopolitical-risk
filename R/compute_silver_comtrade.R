@@ -1,221 +1,150 @@
 # compute_silver_comtrade.R
 #
-# Silver-layer trade indicators derived from the Comtrade monthly parquet.
-# Computes rolling-window metrics separately for five commodity groups so that
-# concentration, volatility, and risk signals are group-specific rather than
-# diluted across all traded goods.
+# Silver-layer trade indicators, built from bronze tables only (no parquet):
+#   bronze.comtrade_code_monthly                 values, kilograms, by code and month
+#   bronze.comtrade_partner_concentration_monthly  trailing 12-month supplier HHIs
+#                                                   (food and fertilizer imports)
+#   bronze.comtrade_mirror_share, bronze.price_lookup, bronze.cmd_meta
 #
-# -- Seasonality treatment ---------------------------------------------------
-#   All volatility, VaR, and shock metrics are computed on year-over-year (YoY)
-#   changes of 12-month rolling sums rather than month-over-month changes of raw
-#   monthly values. This eliminates the need for seasonal decomposition by
-#   construction: each observation compares an equivalent trailing window to the
-#   same window one year prior.
+# -- Commodity groups ------------------------------------------------------------
+#   pink_sheet   World Bank Pink Sheet commodities
+#   food         Food category
+#   energy       Energy category
+#   cereal       Cereals subcategory (a subset of food)
+#   fertilizer   Fertilizers category
 #
-#   r12[t]   = sum of value_usd in months t-11 through t   (rolling 12m sum)
-#   yoy[t]   = (r12[t] / r12[t-12] - 1) * 100             (YoY % change)
+# -- Output tables -------------------------------------------------------------
+#   silver.comtrade_export_groups_monthly   country-month-group, exports
+#   silver.comtrade_import_groups_monthly   country-month-group, imports
+#   silver.comtrade_export_groups_ts        country-year-group (annual)
+#   silver.comtrade_import_groups_ts        country-year-group (annual)
+#   silver.comtrade_unit_value_index_monthly  country-month-flow-subcategory
+#   silver.comtrade_anomalies_monthly       country-month-flow-group
 #
-#   CV columns report the rolling standard deviation of yoy (not SD/mean) because
-#   the mean YoY change is close to zero for stable series, making the ratio
-#   unstable. SD of annual growth rates is a standard economic volatility measure.
-#   Units: percentage points.
+# -- Seasonality ---------------------------------------------------------------
+#   Volatility, VaR and shock metrics use year-over-year changes of 12-month
+#   rolling sums, so each observation compares the same trailing window a year
+#   apart and needs no seasonal adjustment:
+#     r12[t] = sum of value_usd in months t-11 .. t
+#     yoy[t] = (r12[t] / r12[t-12] - 1) * 100
+#   The cv_unweighted and cv_weighted columns are rolling SDs of yoy
+#   (percentage points), not SD / mean.
 #
-# -- Mirror share ------------------------------------------------------------
-#   `mirror_share` joins from bronze.comtrade_mirror_share. It reflects the
-#   share of trade value in that country-month-flow that was estimated from
-#   partner-reported flows rather than self-reported. Surfaced on the dashboard
-#   as a data-quality indicator alongside every figure.
-#
-# -- Commodity groups --------------------------------------------------------
-#   pink_sheet       World Bank Pink Sheet commodities
-#   food             Food category (Cereals, Meat, Oils and Meals, etc.)
-#   energy           Energy category (petroleum, coal, natural gas, LNG)
-#   cereal           Cereal subcategory (subset of food)
-#   fertilizer       Fertilizers category (DAP, urea, potash -- food production inputs)
-#
-# Critical mineral data is sourced from USGS only (compute_silver_usgs.R).
-# Comtrade critical mineral flows are too sparse at monthly level to be reliable.
-#
-# -- Output tables -----------------------------------------------------------
-#
-#   silver.comtrade_export_groups_monthly  country-year-month-group
-#   silver.comtrade_import_groups_monthly  country-year-month-group
-#     Full monthly time series of rolling metrics. Use for dashboard charts.
-#
-#   silver.comtrade_export_groups_ts       country-year-group
-#   silver.comtrade_import_groups_ts       country-year-group
-#     December snapshot of rolling metrics; annual sum for value_usd.
-#     Use for gold scoring and cross-country comparison.
-#
-#   silver.d2_import_hhi_monthly           country-year-month
-#   silver.d2_import_hhi_annual            country-year
-#     Pre-pivoted supplier diversity indicators for D2 Bayesian models.
-#     diversity = 1 - supplier_hhi for food, energy, cereal, fertilizer groups.
-#
-#   silver.d3_export_fragility_monthly     country-year-month
-#   silver.d3_export_fragility_annual      country-year
-#     Pre-pivoted export fragility indicators for D3 Bayesian models.
-#     diversity_partner, diversity_commodity, export_independence from pink_sheet.
-#
-#   silver.monthly_disruption_d2           country-year-month
-#     Six indicators feeding compute_bayes_d2_monthly.R:
-#       food_vol_anomaly_z       food import volume anomaly (winsorized +/-Z_CAP)
-#       food_price_z             food import basket price anomaly (winsorized)
-#       food_cv_basket_wtd       Morgan-Reinhardt food import price volatility
-#       energy_cv_basket_wtd     Morgan-Reinhardt energy import price volatility
-#       fertilizer_cv_basket_wtd Morgan-Reinhardt fertilizer import price volatility
-#
-#   silver.monthly_disruption_d3           country-year-month
-#     Three indicators feeding compute_bayes_d3_monthly.R:
-#       export_vol_anomaly_z     pink_sheet export volume anomaly (winsorized)
-#       export_basket_price_z    export basket price anomaly (winsorized)
-#       cv_basket_wtd            Morgan-Reinhardt export price volatility
-#
-#   silver.bilateral_category_shares       country-partner-year
-#     Annual bilateral import/export shares by category for D4 partner detail:
-#       food_import_share, fertilizer_import_share, energy_import_share, export_share
-#
-# -- Shared group columns ----------------------------------------------------
-#   value_usd              group trade value (monthly; annual = sum)
-#   value_share            group as % of country total trade
-#   mirror_share           share of value estimated via partner-reported flows
+# -- Group columns -------------------------------------------------------------
+#   value_usd              group trade value (monthly; annual = sum of months)
+#   value_share            group share of the country's tracked trade
+#   mirror_share           share of the country-month-flow value from partner reports
 #   cv_unweighted          rolling SD of group-total YoY % changes
-#   cv_weighted            commodity-weighted SD of per-commodity YoY % changes
-#   cv_basket_wtd          Morgan-Reinhardt weighted basket price volatility: SD of
-#                          monthly log price first differences over a 12-month window
-#                          lagged 1 month, weighted by lagged value shares
-#   cv_basket_wb_share     share of basket weight covered by WB Pink prices
-#   commodity_hhi          HHI of 12m rolling commodity shares within group
-#   n_active_commodities   commodities with positive 12m rolling share
-#   top_commodity_share    largest commodity share
-#   top3_commodity_share   top-3 cumulative share
-#   var_05                 5th-pct of rolling YoY distribution
-#   var_10                 10th-pct of rolling YoY distribution
-#   cvar_05                mean of YoY observations <= var_05 (expected shortfall)
-#   max_drawdown           min peak-to-trough of r12 in trailing VAR_WINDOW months
-#   current_drawdown       current r12 vs trailing VAR_WINDOW peak
-#   neg_return_freq        % months where YoY change was negative
-#   [export] partner_hhi / partner_hhi_delta3 / n_partners / top_partner_share
-#   [import] supplier_hhi / supplier_hhi_delta3 / n_suppliers / top_supplier_share
-#   [import] price_avg_usd / price_yoy_pct / price_vol_cv
-#   [monthly] shock              TRUE if this month's YoY < baseline mean - 2 SD
-#   [annual]  shock_months_yr / shock_flag
+#   cv_weighted            value-weighted SD of per-commodity YoY % changes
+#   cv_basket_wtd          Morgan-Reinhardt basket price volatility: SD of monthly
+#                          log price changes over the 12 months t-13 .. t-1,
+#                          weighted by lagged 24-month value shares, over the
+#                          commodities that have a price (no 3-month smoothing)
+#   cv_basket_coverage     share of the basket weight that has a price
+#   cv_basket_wb_share     share of the basket weight priced from bronze.price_lookup
+#                          (the rest from the country's own unit values)
+#   n_active_commodities   commodities with a positive 12-month share
+#   top_commodity_share    largest commodity's 12-month share (0-1)
+#   top3_commodity_share   top three combined (0-1)
+#   var_05, var_10, cvar_05, max_drawdown, current_drawdown, neg_return_freq
+#   [import] supplier_hhi, supplier_hhi_delta3, n_suppliers, top_supplier_share
+#            Trailing 12-month supplier HHI (0-1); _delta3 = change over 3
+#            months. Food and fertilizer only: HHIs are limited to those and to
+#            each country's top-ten products (D-042); NA for the other groups.
+#   uv_index, uv_index_yoy_pct, uv_index_vol_12m, uv_index_coverage
+#            The group's unit-value index (R/unit_value_index.R)
+#   [monthly] shock: YoY below the trailing 24-month mean minus 2 SD
+#   [annual]  shock_months_yr, shock_flag, trend_slope, trend_pct,
+#             mirror_share_annual, months_in_year, snapshot_month
+#   Annual rows take rolling metrics at the year's last month with data
+#   (snapshot_month: 12 for complete years) and sum value_usd over its months.
 #
-# -- Annual-only columns -----------------------------------------------------
-#   trend_slope / trend_pct      OLS slope of annual value, trailing 5 years
-#   mirror_share_annual          annual average mirror share
+# -- Anomalies (comtrade_anomalies_monthly) --------------------------------------
+#   value_anomaly_z     group value vs the same calendar month in earlier years
+#                       (mean / SD, at least BASELINE_MIN_N earlier years),
+#                       winsorized at +/- Z_CAP. It measures value, not volume.
+#   value_anomaly_z_r   the same with median / MAD, not winsorized
+#   price_index         chained index of world prices (bronze.price_lookup) for
+#                       the country's basket: each code's monthly log price
+#                       change, weighted by its trade value over the 12 months
+#                       before; 2015 average = 100; unit-free
+#   price_anomaly_z, price_anomaly_z_r   the index level vs the same calendar
+#                       month in earlier years, as above
+#   The baselines grow from BURN_IN_START_YR, so a trend shifts the z-scores.
 #
-# -- Run position in pipeline ------------------------------------------------
-#   After:  ingest_price_series.R (enriches parquet with price_wb)
-#           ingest_comtrade.R     (writes bronze.cmd_meta, bronze.comtrade_mirror_share)
-#   Before: compute_bayes_d2_annual.R, compute_bayes_d2_monthly.R,
-#           compute_bayes_d3_annual.R, compute_bayes_d3_monthly.R,
-#           compute_d4_network.R
-#
-# Expects: `con` (DBI connection to georisk.duckdb) from run_pipeline.R
+# Expects: `con` and config.R values; bronze Comtrade tables from ingest_comtrade.R
 
 library(DBI)
 library(dplyr)
 library(tidyr)
 library(purrr)
 library(zoo)
-library(stringr)
 library(glue)
 
 if (!exists("con")) stop("No DB connection. Run via run_pipeline.R")
+source("R/unit_value_index.R")
 
-# -- Config ------------------------------------------------------------------
-# START_YR and TS_START_YR inherited from config.R via run_pipeline.R.
-# Guards below catch standalone sourcing.
-if (!exists("START_YR"))    START_YR    <- 2015L
-if (!exists("TS_START_YR")) TS_START_YR <- 2015L
-# Rolling windows read from here (burn-in); outputs start at TS_START_YR (D-027)
+if (!exists("START_YR"))         START_YR         <- 2015L
+if (!exists("TS_START_YR"))      TS_START_YR      <- START_YR
 if (!exists("BURN_IN_START_YR")) BURN_IN_START_YR <- START_YR - 2L
-if (!exists("CMD_MIN_USD")) CMD_MIN_USD <- 1e5
-if (!exists("YOY_CAP"))     YOY_CAP     <- 500
+if (!exists("CMD_MIN_USD"))      CMD_MIN_USD      <- 1e5
+if (!exists("YOY_CAP"))          YOY_CAP          <- 500
 
-# Same parquet as the build, enrichment and bronze steps (config.R).
-if (!exists("COMTRADE_PARQUET")) COMTRADE_PARQUET <- "data/comtrade_parquet"
-parquet_root <- normalizePath(COMTRADE_PARQUET, mustWork = FALSE) |>
-  str_replace_all("\\\\", "/")
-
-WORLD_CODES     <- c("WLD", "_X", "W00")   # excluded from bilateral HHI
 ROLL_SUM_WINDOW <- 12L    # trailing months for rolling sum (r12)
 WEIGHT_WINDOW   <- 24L    # lagged weight lookback for value share weights
 MR_VOL_WIN      <- 12L    # M&R: SD window (t-13 to t-1, lagged 1 month)
 YOY_WINDOW      <- 24L    # YoY observations for vol/VaR/shock statistics
 VAR_WINDOW      <- 12L    # months for drawdown window (on r12 levels)
-TREND_YEARS     <- 5L     # years: OLS slope and cross-year price CV
+TREND_YEARS     <- 5L     # years: OLS slope
 SHOCK_MIN_USD   <- 1e6    # min r12 (USD) before a month can be flagged as shock
-
-# -- Disruption indicator config (monthly_disruption_d2 / d3) ----------------
-RUPTURE_THRESH  <- 0.10   # min trailing 12m share to qualify as "major supplier"
 BASELINE_MIN_N  <- 3L     # min prior same-month obs required for anomaly z-score
-Z_CAP           <- 5      # basket price z-scores winsorized at +/- this value
-MIN_VALUE_SHARE <- 0.001  # group value_share floor; concentration metrics nulled below this;
-                           #   diversity metrics set to 1.0 (no concentration) not NA
-VOL_WINDOW      <- 6L     # rolling window for export revenue/price CV
+Z_CAP           <- 5      # mean/SD z-scores winsorized at +/- this value
+MIN_VALUE_SHARE <- 0.001  # group value_share floor; concentration metrics nulled below this
 
+# supplier: the group in bronze.comtrade_partner_concentration_monthly that holds
+# its import supplier HHI (food and fertilizer only, D-042)
 GROUPS <- list(
-  pink_sheet  = list(where_r   = \(d) filter(d, pink_sheet == 1),
-                     where_sql = "COALESCE(m.pink_sheet, 0) = 1"),
-  food        = list(where_r   = \(d) filter(d, category == "Food"),
-                     where_sql = "t.category = 'Food'"),
-  energy      = list(where_r   = \(d) filter(d, category == "Energy"),
-                     where_sql = "t.category = 'Energy'"),
-  cereal      = list(where_r   = \(d) filter(d, category == "Food", subcategory == "Cereals"),
-                     where_sql = "t.category = 'Food' AND t.subcategory = 'Cereals'"),
-  fertilizer  = list(where_r   = \(d) filter(d, category == "Fertilizers"),
-                     where_sql = "t.category = 'Fertilizers'")
+  pink_sheet = list(r = \(d) filter(d, pink_sheet == 1),
+                    sql = "pink_sheet = 1", supplier = NA_character_),
+  food       = list(r = \(d) filter(d, category == "Food"),
+                    sql = "category = 'Food'", supplier = "Food"),
+  energy     = list(r = \(d) filter(d, category == "Energy"),
+                    sql = "category = 'Energy'", supplier = NA_character_),
+  cereal     = list(r = \(d) filter(d, category == "Food", subcategory == "Cereals"),
+                    sql = "category = 'Food' AND subcategory = 'Cereals'", supplier = NA_character_),
+  fertilizer = list(r = \(d) filter(d, category == "Fertilizers"),
+                    sql = "category = 'Fertilizers'", supplier = "Fertilizers")
 )
 
-wc_sql <- paste(sprintf("'%s'", WORLD_CODES), collapse = ", ")
-
-# -- Helpers -----------------------------------------------------------------
+# -- Helpers -------------------------------------------------------------------
 
 # Lagged same-month robust z-score (median / normalized MAD).
-# Requires df sorted by country_code, month, year (ascending).
-# out_col receives NA when fewer than min_n prior observations exist or MAD == 0.
-# constant = 1.4826 scales MAD to match SD for a normal distribution.
-add_robust_z <- function(df, value_col, out_col, min_n = BASELINE_MIN_N) {
+# NA when fewer than min_n prior observations exist or MAD == 0.
+add_robust_z <- function(df, value_col, out_col, keys, min_n = BASELINE_MIN_N) {
   df |>
-    arrange(country_code, month, year) |>
-    group_by(country_code, month) |>
+    arrange(across(all_of(keys)), month, year) |>
+    group_by(across(all_of(c(keys, "month")))) |>
     mutate(!!out_col := map_dbl(seq_along(.data[[value_col]]), \(i) {
       hist <- .data[[value_col]][seq_len(i - 1)]
       hist <- hist[!is.na(hist)]
       if (length(hist) < min_n) return(NA_real_)
-      m <- median(hist)
       s <- mad(hist, constant = 1.4826)
       if (s == 0) return(NA_real_)
-      (.data[[value_col]][i] - m) / s
+      (.data[[value_col]][i] - median(hist)) / s
     })) |>
     ungroup()
 }
 
-write_silver <- function(df, table_name, con) {
-  df <- mutate(df, transform_ts = Sys.time())
-  dbExecute(con, "CREATE SCHEMA IF NOT EXISTS silver")
-  dbWriteTable(con, DBI::Id(schema = "silver", table = table_name),
-               df, overwrite = TRUE)
-  message(sprintf("  [silver.%s] %d rows written", table_name, nrow(df)))
-}
-
-
-# Rolling SD of YoY changes; NA when fewer than `window` observations available.
-# Input yoy series must be pre-sanitized (no Inf/-Inf) before calling;
-# sd(na.rm=TRUE) handles NA but not Inf.
+# Rolling SD of YoY changes; NA when fewer than `window` observations.
 roll_vol_yoy <- function(yoy, window = YOY_WINDOW) {
-  rollapply(yoy, width = window,
-            FUN = function(v) sd(v, na.rm = TRUE),
+  rollapply(yoy, width = window, FUN = function(v) sd(v, na.rm = TRUE),
             fill = NA, align = "right", partial = FALSE)
 }
 
 # Rolling empirical quantile of YoY changes (VaR)
 roll_var_yoy <- function(yoy, window = YOY_WINDOW, prob) {
-  rollapply(yoy, width = window,
-            FUN = function(v) quantile(v, probs = prob, na.rm = TRUE),
-            fill = NA, align = "right", partial = 8)   # require ~8 obs for quantile
+  rollapply(yoy, width = window, FUN = function(v) quantile(v, probs = prob, na.rm = TRUE),
+            fill = NA, align = "right", partial = 8)
 }
 
 # Rolling CVaR: mean of YoY obs at or below the VaR threshold
@@ -228,9 +157,7 @@ roll_cvar_yoy <- function(yoy, window = YOY_WINDOW, prob) {
             fill = NA, align = "right", partial = 8)
 }
 
-# Shock detection on YoY series.
-# Flags months where yoy[i] < mean(baseline_yoy) - 2*SD(baseline_yoy).
-# Guards: (1) series shorter than window -> no flags; (2) r12 < SHOCK_MIN_USD -> no flag
+# Shock: yoy[i] < mean(prior window) - 2 SD; never when r12 < SHOCK_MIN_USD
 roll_shock_yoy <- function(r12, yoy, window = YOY_WINDOW, min_mean = SHOCK_MIN_USD) {
   n   <- length(yoy)
   out <- rep(FALSE, n)
@@ -240,1290 +167,472 @@ roll_shock_yoy <- function(r12, yoy, window = YOY_WINDOW, min_mean = SHOCK_MIN_U
     base <- yoy[(i - window):(i - 1L)]
     bm   <- mean(base, na.rm = TRUE)
     bs   <- sd(base,   na.rm = TRUE)
-    if (!is.na(bs) && bs > 0)
-      out[i] <- yoy[i] < bm - 2 * bs
+    if (!is.na(bs) && bs > 0) out[i] <- yoy[i] < bm - 2 * bs
   }
   out
 }
 
-# CV of a rolling window (SD / |mean|); NA when mean is near zero.
-# Used for export revenue and basket price volatility metrics.
-roll_cv <- function(x, k = VOL_WINDOW) {
-  rollapply(x, width = k,
-            FUN = function(v) {
-              m <- mean(v, na.rm = TRUE)
-              if (is.na(m) || abs(m) < 1e-9) return(NA_real_)
-              sd(v, na.rm = TRUE) / abs(m)
-            },
-            fill = NA, align = "right", partial = FALSE)
-}
+# -- Core computation --------------------------------------------------------------
 
-# -- Core computation --------------------------------------------------------
-
-# Build complete country-commodity-month grid for one group, compute all
-# rolling metrics on YoY changes of 12m rolling sums (seasonal-neutral).
-# Returns monthly-grain tibble (country_code, year, month, ...).
-compute_group_monthly <- function(monthly_grp, wb_pv = NULL) {
+# One flow and group: complete country-commodity-month grid from
+# BURN_IN_START_YR to each country's last month with data (commodity gaps inside
+# that span are zero trade: every country-month has data through mirroring),
+# then the rolling metrics on YoY changes of 12-month sums.
+compute_group_monthly <- function(monthly_grp, last_mi, wb_pv) {
   active <- monthly_grp |>
     filter(value_usd >= CMD_MIN_USD) |>
     distinct(country_code, commodity_name)
-
   if (nrow(active) == 0) return(tibble())
 
-  max_yr <- max(monthly_grp$year)
+  months <- tibble(mi = seq(BURN_IN_START_YR * 12L, max(last_mi$last_mi))) |>
+    mutate(year = mi %/% 12L, month = mi %% 12L + 1L)
 
-  # Complete grid: gap months get 0
   complete <- active |>
-    cross_join(expand_grid(year = BURN_IN_START_YR:max_yr, month = 1:12)) |>
+    inner_join(last_mi, by = "country_code") |>
+    cross_join(months) |>
+    filter(mi <= last_mi) |>
+    select(-last_mi) |>
     left_join(monthly_grp, by = c("country_code", "commodity_name", "year", "month")) |>
     mutate(value_usd = replace_na(value_usd, 0)) |>
-    arrange(country_code, year, month, commodity_name)
+    arrange(country_code, commodity_name, mi)
 
-  # Country-month group totals
   totals <- complete |>
-    group_by(country_code, year, month) |>
-    summarise(total_usd = sum(value_usd, na.rm = TRUE), .groups = "drop") |>
-    arrange(country_code, year, month)
+    group_by(country_code, year, month, mi) |>
+    summarise(total_usd = sum(value_usd), .groups = "drop") |>
+    arrange(country_code, mi)
 
-  # 12m rolling sum per commodity; used for HHI and weighted vol
   r12_cmd <- complete |>
-    arrange(country_code, commodity_name, year, month) |>
     group_by(country_code, commodity_name) |>
     mutate(r12_cmd = rollsum(value_usd, k = ROLL_SUM_WINDOW, fill = NA, align = "right")) |>
     ungroup()
 
-  # 12m rolling sum and YoY change for group totals
   r12_totals <- totals |>
-    arrange(country_code, year, month) |>  # must be sorted before rollsum
     group_by(country_code) |>
     mutate(
       r12     = rollsum(total_usd, k = ROLL_SUM_WINDOW, fill = NA, align = "right"),
-      # Same CMD_MIN_USD guard as yoy_cmd: near-zero lags produce huge finite YoY
-      yoy_pct = if_else(
-        lag(r12, ROLL_SUM_WINDOW) >= CMD_MIN_USD,
-        (r12 / lag(r12, ROLL_SUM_WINDOW) - 1) * 100,
-        NA_real_
-      ),
-      yoy_pct = pmax(-YOY_CAP, pmin(YOY_CAP, yoy_pct)) # cap before rolling SD
+      # a near-zero base gives huge finite YoY values: require CMD_MIN_USD
+      yoy_pct = if_else(lag(r12, ROLL_SUM_WINDOW) >= CMD_MIN_USD,
+                        (r12 / lag(r12, ROLL_SUM_WINDOW) - 1) * 100, NA_real_),
+      yoy_pct = pmax(-YOY_CAP, pmin(YOY_CAP, yoy_pct))
     ) |>
     ungroup()
 
-  # Unweighted vol: rolling SD of group-total YoY changes
   vol_unw <- r12_totals |>
-    arrange(country_code, year, month) |>  # must be sorted before rollapply
     group_by(country_code) |>
     mutate(cv_unweighted = roll_vol_yoy(yoy_pct)) |>
     ungroup()
 
-  # Commodity-weighted vol: weighted avg of per-commodity YoY SDs
-  # Weights: 24-month rolling trade value, lagged 1 month to avoid look-ahead bias
+  # Weights: 24-month trade value, lagged one month (no look-ahead)
   cv_wtd <- r12_cmd |>
-    arrange(country_code, commodity_name, year, month) |>
     group_by(country_code, commodity_name) |>
     mutate(
-      # Guard: denominator must meet minimum trade threshold.
-      # is.finite() alone is insufficient - a near-zero lag (float artifact)
-      # produces astronomically large but finite YoY values (e.g. 4e18%)
-      # that pass is.finite() and corrupt cv_weighted downstream.
-      yoy_cmd  = if_else(
-        lag(r12_cmd, ROLL_SUM_WINDOW) >= CMD_MIN_USD,
-        (r12_cmd / lag(r12_cmd, ROLL_SUM_WINDOW) - 1) * 100,
-        NA_real_
-      ),
-      yoy_cmd  = pmax(-YOY_CAP, pmin(YOY_CAP, yoy_cmd)), # cap before SD
+      yoy_cmd  = if_else(lag(r12_cmd, ROLL_SUM_WINDOW) >= CMD_MIN_USD,
+                         (r12_cmd / lag(r12_cmd, ROLL_SUM_WINDOW) - 1) * 100, NA_real_),
+      yoy_cmd  = pmax(-YOY_CAP, pmin(YOY_CAP, yoy_cmd)),
       cmd_vol  = roll_vol_yoy(yoy_cmd),
       hist_sum = lag(rollsum(value_usd, k = WEIGHT_WINDOW, fill = NA, align = "right"), 1)
     ) |>
     ungroup() |>
     group_by(country_code, year, month) |>
-    mutate(
-      total_hist = sum(hist_sum, na.rm = TRUE),
-      weight     = if_else(total_hist > 0, replace_na(hist_sum, 0) / total_hist, 0)
-    ) |>
-    summarise(
-      # if_else(is.finite()) guards against any large-finite cmd_vol slipping through
-      cv_weighted = sum(weight * if_else(is.finite(cmd_vol), cmd_vol, 0), na.rm = TRUE),
-      .groups = "drop"
-    ) |>
+    mutate(total_hist = sum(hist_sum, na.rm = TRUE),
+           weight     = if_else(total_hist > 0, replace_na(hist_sum, 0) / total_hist, 0)) |>
+    summarise(cv_weighted = sum(weight * if_else(is.finite(cmd_vol), cmd_vol, 0), na.rm = TRUE),
+              .groups = "drop") |>
     mutate(cv_weighted = if_else(cv_weighted == 0, NA_real_, cv_weighted))
 
-  # Weighted basket price volatility (Morgan-Reinhardt 2016 method)
-  # Uses WB Pink world prices (wb_pv) where available; falls back to Comtrade
-  # implied unit prices for commodities without a Pink Sheet series.
-  # Price vol is commodity-level from Pink Sheet (country-invariant); weights
-  # are country-specific lagged 24m value shares -- same as cv_weighted above.
+  # Morgan-Reinhardt basket price volatility. World prices (bronze.price_lookup)
+  # first; the country's own unit value ($/kg) otherwise. Weights are rescaled
+  # over the commodities that have a price volatility.
   cv_basket <- r12_cmd |>
-    # Join pre-computed world price vol if provided; NA where no Pink Sheet match
-    (\(.) if (!is.null(wb_pv))
-        left_join(., wb_pv, by = c("commodity_name", "year", "month"))
-      else
-        mutate(., price_vol_wb = NA_real_))() |>
-    mutate(
-      # Comtrade fallback: implied unit price when value and qty both present
-      unit_price_ct = if_else(
-        value_usd > 0 & !is.na(qty_comtrade) & qty_comtrade > 0,
-        value_usd / qty_comtrade, NA_real_
-      )
-    ) |>
-    arrange(country_code, commodity_name, year, month) |>
+    left_join(wb_pv, by = c("commodity_name", "year", "month")) |>
+    mutate(unit_price_ct = if_else(!is.na(kg) & kg > 0 & !is.na(value_kg) & value_kg > 0,
+                                   value_kg / kg, NA_real_)) |>
     group_by(country_code, commodity_name) |>
     mutate(
-      # Comtrade fallback: monthly first difference of log unit price (M&R)
-      ln_price_ct  = if_else(!is.na(unit_price_ct), log(unit_price_ct), NA_real_),
-      dlnp_ct      = ln_price_ct - lag(ln_price_ct, 1L),
-      dlnp_ct      = pmax(-3, pmin(3, dlnp_ct)),
-      price_vol_ct = lag(
-        rollapply(dlnp_ct, width = MR_VOL_WIN,
-                  FUN = function(v) sd(v, na.rm = TRUE),
-                  fill = NA, align = "right", partial = FALSE),
-        1L),
-      # WB Pink takes precedence; Comtrade unit price is the fallback
+      ln_price_ct  = log(unit_price_ct),
+      dlnp_ct      = pmax(-3, pmin(3, ln_price_ct - lag(ln_price_ct, 1L))),
+      price_vol_ct = lag(rollapply(dlnp_ct, width = MR_VOL_WIN, FUN = function(v) sd(v, na.rm = TRUE),
+                                   fill = NA, align = "right", partial = FALSE), 1L),
       price_vol    = coalesce(price_vol_wb, price_vol_ct),
       hist_sum     = lag(rollsum(value_usd, k = WEIGHT_WINDOW, fill = NA, align = "right"), 1)
     ) |>
     ungroup() |>
     group_by(country_code, year, month) |>
-    mutate(
-      total_hist = sum(hist_sum, na.rm = TRUE),
-      weight     = if_else(total_hist > 0, replace_na(hist_sum, 0) / total_hist, 0)
-    ) |>
+    mutate(total_hist = sum(hist_sum, na.rm = TRUE),
+           weight     = if_else(total_hist > 0, replace_na(hist_sum, 0) / total_hist, 0),
+           priced     = is.finite(price_vol)) |>
     summarise(
-      cv_basket_wtd = sum(weight * if_else(is.finite(price_vol), price_vol, 0), na.rm = TRUE),
-      # share of basket weight covered by WB Pink prices (vs Comtrade unit price fallback)
-      cv_basket_wb_share = sum(
-        weight * if_else(!is.na(price_vol_wb) & is.finite(price_vol_wb), 1, 0),
-        na.rm = TRUE
-      ),
+      cv_basket_coverage = sum(weight[priced]),
+      cv_basket_wtd      = if_else(cv_basket_coverage > 0,
+                                   sum(weight[priced] * price_vol[priced]) / cv_basket_coverage,
+                                   NA_real_),
+      cv_basket_wb_share = sum(weight[!is.na(price_vol_wb) & is.finite(price_vol_wb)]),
       .groups = "drop"
     ) |>
-    mutate(
-      cv_basket_wtd      = if_else(cv_basket_wtd == 0, NA_real_, cv_basket_wtd),
-      cv_basket_wb_share = if_else(is.na(cv_basket_wtd), NA_real_, cv_basket_wb_share)
-    )
+    mutate(cv_basket_coverage = if_else(is.na(cv_basket_wtd), NA_real_, cv_basket_coverage),
+           cv_basket_wb_share = if_else(is.na(cv_basket_wtd), NA_real_, cv_basket_wb_share))
 
-  # Commodity HHI: shares of 12m rolling sums within group (shares in %)
+  # Commodity shares of the group's 12-month value (0-1); no HHI (D-042)
   cmd_hhi <- r12_cmd |>
     group_by(country_code, year, month) |>
-    mutate(
-      rolling_total = sum(r12_cmd, na.rm = TRUE),
-      cmd_share     = if_else(rolling_total > 0,
-                              replace_na(r12_cmd, 0) / rolling_total * 100, 0)
-    ) |>
-    arrange(desc(cmd_share)) |>
+    mutate(rolling_total = sum(r12_cmd, na.rm = TRUE),
+           cmd_share     = if_else(rolling_total > 0, replace_na(r12_cmd, 0) / rolling_total, 0)) |>
+    arrange(desc(cmd_share), .by_group = TRUE) |>
     summarise(
-      commodity_hhi        = sum(cmd_share^2, na.rm = TRUE),
       n_active_commodities = as.integer(sum(cmd_share > 0)),
-      top_commodity_share  = first(cmd_share),
-      top3_commodity_share = sum(head(cmd_share, 3), na.rm = TRUE),
+      top_commodity_share  = if_else(first(rolling_total) > 0, first(cmd_share), NA_real_),
+      top3_commodity_share = if_else(first(rolling_total) > 0, sum(head(cmd_share, 3)), NA_real_),
       .groups = "drop"
     )
 
-  # VaR, drawdown, neg_return_freq, shock -- all on YoY / r12
   risk <- vol_unw |>
-    arrange(country_code, year, month) |>  # must precede group_by for rolling fns
     group_by(country_code) |>
     mutate(
       var_05           = roll_var_yoy(yoy_pct, prob = 0.05),
       var_10           = roll_var_yoy(yoy_pct, prob = 0.10),
       cvar_05          = roll_cvar_yoy(yoy_pct, prob = 0.05),
       rolling_peak     = rollmax(r12, k = VAR_WINDOW, fill = NA, align = "right"),
-      current_drawdown = (r12 / rolling_peak - 1) * 100,        # on smoothed r12 series
-      max_drawdown     = rollapply(
-        current_drawdown, width = VAR_WINDOW,
-        FUN = function(x) if (all(is.na(x))) NA_real_ else min(x, na.rm = TRUE),
-        fill = NA, align = "right", partial = 6),
-      neg_return_freq  = rollapply(
-        yoy_pct, width = YOY_WINDOW,
-        FUN = function(x) mean(x < 0, na.rm = TRUE) * 100,      # % months YoY negative
-        fill = NA, align = "right", partial = 6),
+      current_drawdown = (r12 / rolling_peak - 1) * 100,
+      max_drawdown     = rollapply(current_drawdown, width = VAR_WINDOW,
+                                   FUN = function(x) if (all(is.na(x))) NA_real_ else min(x, na.rm = TRUE),
+                                   fill = NA, align = "right", partial = 6),
+      neg_return_freq  = rollapply(yoy_pct, width = YOY_WINDOW,
+                                   FUN = function(x) mean(x < 0, na.rm = TRUE) * 100,
+                                   fill = NA, align = "right", partial = 6),
       shock            = roll_shock_yoy(r12, yoy_pct)
     ) |>
     ungroup()
 
-  # Join all monthly metrics; preserve monthly grain
   vol_unw |>
     select(country_code, year, month, value_usd = total_usd, cv_unweighted) |>
     left_join(cv_wtd,    by = c("country_code", "year", "month")) |>
     left_join(cv_basket, by = c("country_code", "year", "month")) |>
-    left_join(cmd_hhi, by = c("country_code", "year", "month")) |>
-    left_join(
-      risk |> select(country_code, year, month,
-                     var_05, var_10, cvar_05,
-                     max_drawdown, current_drawdown, neg_return_freq,
-                     shock),
-      by = c("country_code", "year", "month")
-    )
+    left_join(cmd_hhi,   by = c("country_code", "year", "month")) |>
+    left_join(risk |> select(country_code, year, month, var_05, var_10, cvar_05,
+                             max_drawdown, current_drawdown, neg_return_freq, shock),
+              by = c("country_code", "year", "month"))
 }
 
-# Collapse monthly to annual: value_usd = sum; rolling metrics = December snapshot
-monthly_to_annual <- function(monthly) {
+# Annual: value = sum of months; rolling metrics at the year's last month
+monthly_to_annual <- function(monthly, snapshot_cols) {
   monthly |>
     group_by(country_code, year) |>
+    arrange(month, .by_group = TRUE) |>
     summarise(
-      value_usd            = sum(value_usd, na.rm = TRUE),
-      cv_unweighted        = cv_unweighted[month == 12][1],
-      cv_weighted          = cv_weighted[month == 12][1],
-      cv_basket_wtd        = cv_basket_wtd[month == 12][1],
-      cv_basket_wb_share   = cv_basket_wb_share[month == 12][1],
-      commodity_hhi        = commodity_hhi[month == 12][1],
-      n_active_commodities = n_active_commodities[month == 12][1],
-      top_commodity_share  = top_commodity_share[month == 12][1],
-      top3_commodity_share = top3_commodity_share[month == 12][1],
-      var_05               = var_05[month == 12][1],
-      var_10               = var_10[month == 12][1],
-      cvar_05              = cvar_05[month == 12][1],
-      max_drawdown         = max_drawdown[month == 12][1],
-      current_drawdown     = current_drawdown[month == 12][1],
-      neg_return_freq      = neg_return_freq[month == 12][1],
+      value_usd      = sum(value_usd, na.rm = TRUE),
+      months_in_year = n(),
+      snapshot_month = last(month),
+      across(any_of(snapshot_cols), last),
       .groups = "drop"
     ) |>
     filter(value_usd > 0)
 }
 
-# OLS trend appended to annual table
-# OLS slope of value_usd ~ year over a trailing TREND_YEARS window.
-# Computed per country-year (local OLS); requires >= 3 observations.
-fit_ols <- function(x, y) {
-  b <- coef(lm(y ~ x))[["x"]]
-  list(slope = b, slope_pct = b / abs(mean(y)) * 100)
-}
-
+# OLS slope of annual value over a trailing TREND_YEARS window (>= 3 years)
 add_ols_trend <- function(annual) {
+  fit <- function(x, y) {
+    b <- coef(lm(y ~ x))[["x"]]
+    c(slope = b, pct = b / abs(mean(y)) * 100)
+  }
   annual |>
     arrange(country_code, year) |>
     group_by(country_code) |>
     mutate(
-      trend_slope = map_dbl(row_number(), \(i) {
-        start <- max(1L, i - TREND_YEARS + 1L)
-        mask  <- !is.na(value_usd[start:i])
-        if (sum(mask) < 3) return(NA_real_)
-        fit_ols(year[start:i][mask], value_usd[start:i][mask])$slope
+      trend = map(row_number(), \(i) {
+        keep <- year >= year[i] - TREND_YEARS + 1L & year <= year[i] & !is.na(value_usd)
+        if (sum(keep) < 3) c(slope = NA_real_, pct = NA_real_) else fit(year[keep], value_usd[keep])
       }),
-      trend_pct = map_dbl(row_number(), \(i) {
-        start <- max(1L, i - TREND_YEARS + 1L)
-        mask  <- !is.na(value_usd[start:i])
-        if (sum(mask) < 3) return(NA_real_)
-        fit_ols(year[start:i][mask], value_usd[start:i][mask])$slope_pct
-      })
+      trend_slope = map_dbl(trend, "slope"),
+      trend_pct   = map_dbl(trend, "pct")
     ) |>
+    select(-trend) |>
     ungroup()
 }
 
-# Bilateral HHI computed annually in DuckDB, broadcast to monthly spine
-bilateral_hhi_monthly <- function(flow, where_sql, month_spine) {
-  annual_hhi <- dbGetQuery(con, glue("
-    WITH flows AS (
-      SELECT t.iso3c AS country_code, t.yr AS year, t.partner_iso3c AS partner,
-             SUM(t.constant_value_2024) AS value_usd
-      FROM comtrade_raw t
-      LEFT JOIN bronze.cmd_meta m ON t.cmd_code = m.cmd_code
-      WHERE t.flow_desc = '{flow}' AND t.constant_value_2024 > 0
-        AND t.partner_iso3c NOT IN ({wc_sql})
-        AND {where_sql}
-      GROUP BY t.iso3c, t.yr, t.partner_iso3c
-    ),
-    totals AS (
-      SELECT country_code, year, SUM(value_usd) AS total
-      FROM flows GROUP BY country_code, year
-    )
-    SELECT f.country_code, f.year,
-      SUM(POWER(f.value_usd / t.total, 2)) AS bilateral_hhi,
-      COUNT(DISTINCT f.partner)             AS n_partners,
-      MAX(f.value_usd / t.total)            AS top_partner_share
-    FROM flows f JOIN totals t USING (country_code, year)
-    GROUP BY f.country_code, f.year
-  ")) |>
-    as_tibble() |>
-    arrange(country_code, year) |>
-    group_by(country_code) |>
-    mutate(bilateral_hhi_delta3 = bilateral_hhi - lag(bilateral_hhi, 3)) |>
-    ungroup()
-
-  month_spine |> left_join(annual_hhi, by = c("country_code", "year"))
+null_below_share <- function(df, cols) {
+  df |> mutate(across(any_of(cols), \(x) if_else(value_share < MIN_VALUE_SHARE, NA_real_, as.double(x))))
 }
 
-# Import unit prices: annual averages broadcast to monthly spine
-import_price_monthly <- function(where_sql, month_spine) {
-  annual_price <- dbGetQuery(con, glue("
-    SELECT t.iso3c AS country_code, t.yr AS year, t.mon AS month,
-      SUM(t.constant_value_2024) / NULLIF(SUM(t.qty_comtrade), 0) AS unit_price
-    FROM comtrade_raw t
-    LEFT JOIN bronze.cmd_meta m ON t.cmd_code = m.cmd_code
-    WHERE t.flow_desc = 'Import' AND t.constant_value_2024 > 0
-      AND t.qty_comtrade > 0 AND {where_sql}
-    GROUP BY t.iso3c, t.yr, t.mon
-  ")) |>
-    as_tibble() |>
-    group_by(country_code, year) |>
-    summarise(
-      price_avg_usd  = mean(unit_price, na.rm = TRUE),
-      n_price_months = sum(!is.na(unit_price)),
-      .groups = "drop"
-    ) |>
-    filter(n_price_months >= 4) |>
-    arrange(country_code, year) |>
-    group_by(country_code) |>
-    mutate(
-      price_yoy_pct = (price_avg_usd / lag(price_avg_usd) - 1) * 100,
-      price_vol_cv  = map_dbl(row_number(), \(i) {
-        start <- max(1L, i - TREND_YEARS + 1L)
-        vals  <- price_avg_usd[start:i]
-        if (sum(!is.na(vals)) < 3) return(NA_real_)
-        m <- mean(vals, na.rm = TRUE)
-        if (abs(m) < 1e-9) return(NA_real_)
-        sd(vals, na.rm = TRUE) / abs(m)
-      })
-    ) |>
-    ungroup() |>
-    select(country_code, year, price_avg_usd, price_yoy_pct, price_vol_cv)
+# -- Inputs from bronze ------------------------------------------------------------
 
-  month_spine |> left_join(annual_price, by = c("country_code", "year"))
-}
+message("--- Comtrade silver: reading bronze ---")
 
-# Setup: re-register parquet view
-message("--- Comtrade silver: registering parquet view ---")
+monthly_all <- dbGetQuery(con, "
+  SELECT iso3c AS country_code, yr AS year, mon AS month, flow_desc,
+         commodity_name, category, subcategory, MAX(pink_sheet) AS pink_sheet,
+         SUM(value_usd) AS value_usd, SUM(kg) AS kg, SUM(value_kg) AS value_kg
+  FROM bronze.comtrade_code_monthly
+  GROUP BY ALL
+") |> as_tibble()
+message(sprintf("  %s country-commodity-month records | %d countries",
+                format(nrow(monthly_all), big.mark = ","), n_distinct(monthly_all$country_code)))
 
-glob <- paste0(parquet_root, "/**/*.parquet")
-if (!file.exists(parquet_root))
-  stop("Comtrade parquet not found: ", parquet_root)
+last_mi_all <- dbGetQuery(con, "
+  SELECT iso3c AS country_code, flow_desc, MAX(mi) AS last_mi
+  FROM bronze.comtrade_code_monthly GROUP BY ALL") |> as_tibble()
 
-dbExecute(con, glue("
-  CREATE OR REPLACE VIEW comtrade_raw AS
-  SELECT p.* FROM read_parquet('{glob}', hive_partitioning = TRUE, union_by_name = TRUE) p
-  JOIN bronze.cmd_meta m ON p.cmd_code = m.cmd_code
-                        AND m.broad_heading = 0   -- exposure only (D-029)
-                        AND m.manufactured = 0    -- commodities only (D-032)
-  WHERE p.yr >= {BURN_IN_START_YR}
-"))
-message(sprintf("  %s rows available",
-  format(dbGetQuery(con, "SELECT COUNT(*) AS n FROM comtrade_raw")$n, big.mark = ",")))
+grand_monthly <- monthly_all |>
+  group_by(country_code, year, month, flow_desc) |>
+  summarise(grand_usd = sum(value_usd), .groups = "drop")
+grand_annual <- grand_monthly |>
+  group_by(country_code, year, flow_desc) |>
+  summarise(grand_usd = sum(grand_usd), .groups = "drop")
 
-# Pre-compute WB Pink world price volatility (commodity-month level)
-# price_wb sourced from bronze.price_lookup (written by ingest_price_series.R).
-# Pulled here as a distinct commodity-month series -- country-invariant, so
-# computed once and passed into compute_group_monthly as the wb_pv argument.
-message("--- Comtrade silver: pre-computing WB Pink world price volatility ---")
+mirror <- dbGetQuery(con, "
+  SELECT country_code, year, month, flow_desc, mirror_share FROM bronze.comtrade_mirror_share
+") |> as_tibble()
 
+# World price volatility per commodity-month (Morgan-Reinhardt): SD of monthly
+# log price changes over t-13 .. t-1
 wb_price_vol <- dbGetQuery(con, "
-  SELECT m.commodity_name,
-         p.yr AS year, p.mon AS month,
-         AVG(p.price_wb) AS price_wb
-  FROM bronze.price_lookup p
-  JOIN bronze.cmd_meta m USING (cmd_code)
-  WHERE p.price_wb IS NOT NULL AND p.price_wb > 0
-  GROUP BY m.commodity_name, p.yr, p.mon
+  SELECT m.commodity_name, p.yr AS year, p.mon AS month, AVG(p.price_wb) AS price_wb
+  FROM bronze.price_lookup p JOIN bronze.cmd_meta m USING (cmd_code)
+  WHERE p.price_wb > 0
+  GROUP BY ALL
 ") |>
   as_tibble() |>
   arrange(commodity_name, year, month) |>
   group_by(commodity_name) |>
-  mutate(
-    ln_price     = log(price_wb),
-    # 3-month moving average of log price to reduce reporting noise (M&R adaptation)
-    # Monthly first difference of log price (M&R)
-    dlnp         = ln_price - lag(ln_price, 1L),
-    dlnp         = pmax(-3, pmin(3, dlnp)),
-    # SD over prior 12 months, lagged 1 month so current month excluded (M&R: t-13 to t-1)
-    price_vol_wb = lag(
-      rollapply(dlnp, width = MR_VOL_WIN,
-                FUN = function(v) sd(v, na.rm = TRUE),
-                fill = NA, align = "right", partial = FALSE),
-      1L)
-  ) |>
+  mutate(dlnp = pmax(-3, pmin(3, log(price_wb) - lag(log(price_wb)))),
+         price_vol_wb = lag(rollapply(dlnp, width = MR_VOL_WIN, FUN = function(v) sd(v, na.rm = TRUE),
+                                      fill = NA, align = "right", partial = FALSE), 1L)) |>
   ungroup() |>
   filter(!is.na(price_vol_wb)) |>
-  select(year, month, commodity_name, price_vol_wb)
+  select(commodity_name, year, month, price_vol_wb)
 
-message(sprintf("  WB Pink price vol: %d commodity-months | %d series",
-  nrow(wb_price_vol), n_distinct(wb_price_vol$commodity_name)))
-
-# Load mirror share from bronze (computed by ingest_comtrade.R)
-# Joined to monthly outputs as a data-quality transparency field
-message("--- Comtrade silver: loading mirror share ---")
-
-mirror_export <- dbGetQuery(con, "
-  SELECT country_code, year, month, mirror_share
-  FROM bronze.comtrade_mirror_share
-  WHERE flow_desc = 'Export'
-") |> as_tibble()
-
-mirror_import <- dbGetQuery(con, "
-  SELECT country_code, year, month, mirror_share
-  FROM bronze.comtrade_mirror_share
+partner_conc <- dbGetQuery(con, "
+  SELECT iso3c AS country_code, yr AS year, mon AS month, yr * 12 + mon - 1 AS mi,
+         grp, partner_hhi, n_partners, top_partner_share
+  FROM bronze.comtrade_partner_concentration_monthly
   WHERE flow_desc = 'Import'
 ") |> as_tibble()
 
-message(sprintf("  mirror export: %d country-months | mirror import: %d country-months",
-  nrow(mirror_export), nrow(mirror_import)))
+# -- Group unit-value indexes --------------------------------------------------------
 
-# Single data pull with group flags attached
-# MAX() handles commodity_names spanning cmd_codes with differing flag values
-message("--- Comtrade silver: pulling monthly commodity data (all groups) ---")
+message("--- Comtrade silver: unit-value indexes ---")
 
-monthly_all <- dbGetQuery(con, "
-  SELECT
-    t.iso3c AS country_code, t.yr AS year, t.mon AS month,
-    t.flow_desc, t.commodity_name, t.category, t.subcategory,
-    COALESCE(MAX(m.pink_sheet), 0)       AS pink_sheet,
-    COALESCE(MAX(m.critical_mineral), 0) AS critical_mineral,
-    SUM(t.constant_value_2024)           AS value_usd,
-    SUM(t.qty_comtrade)                  AS qty_comtrade   -- for implicit unit price
-  FROM comtrade_raw t
-  LEFT JOIN bronze.cmd_meta m ON t.cmd_code = m.cmd_code
-  WHERE t.constant_value_2024 > 0 AND t.commodity_name IS NOT NULL
-  GROUP BY t.iso3c, t.yr, t.mon, t.flow_desc, t.commodity_name, t.category, t.subcategory
-") |> as_tibble()
+dbExecute(con, paste(
+  "CREATE OR REPLACE TEMP VIEW uv_group_in AS",
+  paste(sprintf(
+    "SELECT iso3c, flow_desc, '%s' AS commodity_group, cmd_code, mi, value_usd, value_kg, kg
+     FROM bronze.comtrade_code_monthly WHERE %s", names(GROUPS), map_chr(GROUPS, "sql")),
+    collapse = " UNION ALL ")))
+uv_group <- compute_uv_index(con, "uv_group_in", c("iso3c", "flow_desc", "commodity_group")) |>
+  transmute(country_code = iso3c, year, month, flow_desc, commodity_group,
+            uv_index, uv_index_yoy_pct = uv_yoy_pct, uv_index_vol_12m = uv_vol_12m,
+            uv_index_coverage = value_coverage)
 
-message(sprintf("  %s country-commodity-month records | %d countries",
-  format(nrow(monthly_all), big.mark = ","), n_distinct(monthly_all$country_code)))
-
-exports_raw <- monthly_all |> filter(flow_desc == "Export") |> select(-flow_desc)
-imports_raw <- monthly_all |> filter(flow_desc == "Import") |> select(-flow_desc)
-
-# Grand totals for value_share denominators
-monthly_export_total <- exports_raw |>
-  group_by(country_code, year, month) |>
-  summarise(grand_usd = sum(value_usd, na.rm = TRUE), .groups = "drop")
-
-monthly_import_total <- imports_raw |>
-  group_by(country_code, year, month) |>
-  summarise(grand_usd = sum(value_usd, na.rm = TRUE), .groups = "drop")
-
-annual_export_total <- monthly_export_total |>
-  group_by(country_code, year) |>
-  summarise(grand_usd = sum(grand_usd, na.rm = TRUE), .groups = "drop")
-
-annual_import_total <- monthly_import_total |>
-  group_by(country_code, year) |>
-  summarise(grand_usd = sum(grand_usd, na.rm = TRUE), .groups = "drop")
-
-# SILVER -- export groups
-message("--- Comtrade silver: export groups ---")
-
-export_monthly_list <- list()
-export_annual_list  <- list()
-
-for (grp in names(GROUPS)) {
-  g <- GROUPS[[grp]]
-  message(sprintf("  [%s] exports...", grp))
-
-  monthly_grp <- g$where_r(exports_raw) |>
-    select(country_code, year, month, commodity_name, value_usd, qty_comtrade)
-
-  monthly <- compute_group_monthly(monthly_grp, wb_pv = wb_price_vol)
-  if (nrow(monthly) == 0) next
-
-  month_spine <- monthly |> distinct(country_code, year, month)
-
-  phhi <- bilateral_hhi_monthly("Export", g$where_sql, month_spine) |>
-    rename(partner_hhi        = bilateral_hhi,
-           partner_hhi_delta3 = bilateral_hhi_delta3)
-
-  annual_shock <- monthly |>
-    group_by(country_code, year) |>
-    summarise(
-      shock_months_yr = as.integer(sum(shock, na.rm = TRUE)),
-      shock_flag      = as.integer(any(shock, na.rm = TRUE)),
-      .groups = "drop"
-    )
-
-  # Monthly: join partner HHI, mirror share, grand total
-  export_monthly_list[[grp]] <- monthly |>
-    left_join(phhi,                 by = c("country_code", "year", "month")) |>
-    left_join(mirror_export,        by = c("country_code", "year", "month")) |>
-    left_join(monthly_export_total, by = c("country_code", "year", "month")) |>
-    mutate(value_share = value_usd / grand_usd, commodity_group = grp) |>
-      mutate(
-    commodity_hhi = if_else(value_share < MIN_VALUE_SHARE, NA_real_, as.double(commodity_hhi)),
-    n_active_commodities = if_else(value_share < MIN_VALUE_SHARE, NA_real_, as.double(n_active_commodities)),
-    top_commodity_share = if_else(value_share < MIN_VALUE_SHARE, NA_real_, as.double(top_commodity_share)),
-    top3_commodity_share = if_else(value_share < MIN_VALUE_SHARE, NA_real_, as.double(top3_commodity_share)),
-    partner_hhi = if_else(value_share < MIN_VALUE_SHARE, NA_real_, as.double(partner_hhi)),
-    partner_hhi_delta3 = if_else(value_share < MIN_VALUE_SHARE, NA_real_, as.double(partner_hhi_delta3)),
-    n_partners = if_else(value_share < MIN_VALUE_SHARE, NA_real_, as.double(n_partners)),
-    top_partner_share = if_else(value_share < MIN_VALUE_SHARE, NA_real_, as.double(top_partner_share))
-  ) |>
-    select(-grand_usd)
-
-  # Annual: Dec snapshot for rolling metrics, annual sum for value
-  annual <- monthly_to_annual(monthly) |> add_ols_trend()
-
-  annual_phhi <- phhi |>
-    filter(month == 12) |>
-    select(country_code, year,
-           partner_hhi, partner_hhi_delta3, n_partners, top_partner_share)
-
-  # Mirror share: annual average (mean of monthly values for the year)
-  annual_mirror_exp <- mirror_export |>
-    group_by(country_code, year) |>
-    summarise(mirror_share_annual = mean(mirror_share, na.rm = TRUE), .groups = "drop")
-
-  export_annual_list[[grp]] <- annual |>
-    left_join(annual_phhi,         by = c("country_code", "year")) |>
-    left_join(annual_shock,        by = c("country_code", "year")) |>
-    left_join(annual_mirror_exp,   by = c("country_code", "year")) |>
-    left_join(annual_export_total, by = c("country_code", "year")) |>
-    mutate(value_share = value_usd / grand_usd, commodity_group = grp) |>
-      mutate(
-    commodity_hhi = if_else(value_share < MIN_VALUE_SHARE, NA_real_, as.double(commodity_hhi)),
-    n_active_commodities = if_else(value_share < MIN_VALUE_SHARE, NA_real_, as.double(n_active_commodities)),
-    top_commodity_share = if_else(value_share < MIN_VALUE_SHARE, NA_real_, as.double(top_commodity_share)),
-    top3_commodity_share = if_else(value_share < MIN_VALUE_SHARE, NA_real_, as.double(top3_commodity_share)),
-    partner_hhi = if_else(value_share < MIN_VALUE_SHARE, NA_real_, as.double(partner_hhi)),
-    partner_hhi_delta3 = if_else(value_share < MIN_VALUE_SHARE, NA_real_, as.double(partner_hhi_delta3)),
-    n_partners = if_else(value_share < MIN_VALUE_SHARE, NA_real_, as.double(n_partners)),
-    top_partner_share = if_else(value_share < MIN_VALUE_SHARE, NA_real_, as.double(top_partner_share))
-  ) |>
-    select(-grand_usd)
-}
-
-# Column ordering
-col_monthly_exp <- c(
-  "country_code", "year", "month", "commodity_group",
-  "value_usd", "value_share", "mirror_share",
-  "cv_unweighted", "cv_weighted", "cv_basket_wtd", "cv_basket_wb_share",
-  "commodity_hhi", "n_active_commodities", "top_commodity_share", "top3_commodity_share",
-  "var_05", "var_10", "cvar_05",
-  "max_drawdown", "current_drawdown", "neg_return_freq",
-  "partner_hhi", "partner_hhi_delta3", "n_partners", "top_partner_share",
-  "shock"
-)
-col_annual_exp <- c(
-  "country_code", "year", "commodity_group",
-  "value_usd", "value_share", "mirror_share_annual",
-  "cv_unweighted", "cv_weighted", "cv_basket_wtd", "cv_basket_wb_share",
-  "commodity_hhi", "n_active_commodities", "top_commodity_share", "top3_commodity_share",
-  "trend_slope", "trend_pct",
-  "var_05", "var_10", "cvar_05",
-  "max_drawdown", "current_drawdown", "neg_return_freq",
-  "partner_hhi", "partner_hhi_delta3", "n_partners", "top_partner_share",
-  "shock_months_yr", "shock_flag"
-)
-
-comtrade_export_groups_monthly <- bind_rows(export_monthly_list) |>
+dbExecute(con, "
+  CREATE OR REPLACE TEMP VIEW uv_sub_in AS
+  SELECT iso3c, flow_desc, category, subcategory, cmd_code, mi, value_usd, value_kg, kg
+  FROM bronze.comtrade_code_monthly")
+uv_sub <- compute_uv_index(con, "uv_sub_in", c("iso3c", "flow_desc", "category", "subcategory"))
+# Keep baskets that hold kilogram-priced codes at all
+uv_sub <- uv_sub |>
+  group_by(iso3c, flow_desc, category, subcategory) |>
+  filter(any(n_codes_priced > 0)) |>
+  ungroup() |>
   filter(year >= TS_START_YR) |>
-  select(all_of(col_monthly_exp))
+  transmute(country_code = iso3c, year, month, flow_desc, category, subcategory,
+            uv_index, uv_dln, uv_yoy_pct, uv_vol_12m, n_codes_priced, value_coverage)
+write_silver(uv_sub, "comtrade_unit_value_index_monthly", con)
 
-comtrade_export_groups_ts <- bind_rows(export_annual_list) |>
-  filter(year >= TS_START_YR) |>
-  select(all_of(col_annual_exp))
+# -- Group tables, both flows ---------------------------------------------------------
 
-write_silver(comtrade_export_groups_monthly, "comtrade_export_groups_monthly", con)
-write_silver(comtrade_export_groups_ts,      "comtrade_export_groups_ts",      con)
+snapshot_cols <- c("cv_unweighted", "cv_weighted", "cv_basket_wtd", "cv_basket_coverage",
+                   "cv_basket_wb_share", "n_active_commodities",
+                   "top_commodity_share", "top3_commodity_share", "var_05", "var_10", "cvar_05",
+                   "max_drawdown", "current_drawdown", "neg_return_freq",
+                   "partner_hhi", "partner_hhi_delta3", "n_partners", "top_partner_share",
+                   "uv_index", "uv_index_yoy_pct", "uv_index_vol_12m", "uv_index_coverage")
+conc_cols <- c("n_active_commodities", "top_commodity_share", "top3_commodity_share",
+               "partner_hhi", "partner_hhi_delta3", "n_partners", "top_partner_share")
 
-# SILVER -- import groups
-message("--- Comtrade silver: import groups ---")
+build_flow <- function(flow) {
+  message(sprintf("--- Comtrade silver: %s groups ---", tolower(flow)))
+  flow_rows <- monthly_all |> filter(flow_desc == flow)
+  last_mi   <- last_mi_all |> filter(flow_desc == flow) |> select(country_code, last_mi)
+  mirror_f  <- mirror |> filter(flow_desc == flow) |> select(-flow_desc)
+  grand_m   <- grand_monthly |> filter(flow_desc == flow) |> select(-flow_desc)
+  grand_a   <- grand_annual |> filter(flow_desc == flow) |> select(-flow_desc)
 
-import_monthly_list <- list()
-import_annual_list  <- list()
+  out_m <- list(); out_a <- list()
+  for (grp in names(GROUPS)) {
+    g <- GROUPS[[grp]]
+    message(sprintf("  [%s]", grp))
+    monthly <- compute_group_monthly(
+      g$r(flow_rows) |> select(country_code, year, month, commodity_name, value_usd, kg, value_kg),
+      last_mi, wb_price_vol)
+    if (nrow(monthly) == 0) next
 
-for (grp in names(GROUPS)) {
-  g <- GROUPS[[grp]]
-  message(sprintf("  [%s] imports...", grp))
+    # Supplier HHI: imports of food and fertilizer only (empty for the rest)
+    if (flow == "Import") {
+      pc <- partner_conc |>
+        filter(grp == coalesce(g$supplier, "<none>")) |>
+        arrange(country_code, mi)
+      pc <- pc |>
+        left_join(pc |> transmute(country_code, mi = mi + 3L, hhi_3 = partner_hhi),
+                  by = c("country_code", "mi")) |>
+        transmute(country_code, year, month, partner_hhi, partner_hhi_delta3 = partner_hhi - hhi_3,
+                  n_partners, top_partner_share)
+      monthly <- monthly |> left_join(pc, by = c("country_code", "year", "month"))
+    }
+    uv <- uv_group |> filter(flow_desc == flow, commodity_group == grp) |>
+      select(-flow_desc, -commodity_group)
 
-  monthly_grp <- g$where_r(imports_raw) |>
-    select(country_code, year, month, commodity_name, value_usd, qty_comtrade)
+    monthly <- monthly |>
+      left_join(uv,       by = c("country_code", "year", "month")) |>
+      left_join(mirror_f, by = c("country_code", "year", "month")) |>
+      left_join(grand_m,  by = c("country_code", "year", "month")) |>
+      mutate(value_share = value_usd / grand_usd, commodity_group = grp) |>
+      null_below_share(conc_cols) |>
+      select(-grand_usd)
 
-  monthly <- compute_group_monthly(monthly_grp, wb_pv = wb_price_vol)
-  if (nrow(monthly) == 0) next
+    annual <- monthly_to_annual(monthly, snapshot_cols) |>
+      add_ols_trend() |>
+      left_join(monthly |> group_by(country_code, year) |>
+                  summarise(shock_months_yr = as.integer(sum(shock, na.rm = TRUE)),
+                            shock_flag      = as.integer(any(shock, na.rm = TRUE)),
+                            mirror_share_annual = mean(mirror_share, na.rm = TRUE),
+                            .groups = "drop"),
+                by = c("country_code", "year")) |>
+      left_join(grand_a, by = c("country_code", "year")) |>
+      mutate(value_share = value_usd / grand_usd, commodity_group = grp) |>
+      null_below_share(conc_cols) |>
+      select(-grand_usd)
 
-  month_spine <- monthly |> distinct(country_code, year, month)
+    out_m[[grp]] <- monthly
+    out_a[[grp]] <- annual
+  }
 
-  shhi <- bilateral_hhi_monthly("Import", g$where_sql, month_spine) |>
-    rename(supplier_hhi        = bilateral_hhi,
-           supplier_hhi_delta3 = bilateral_hhi_delta3,
-           n_suppliers         = n_partners,
-           top_supplier_share  = top_partner_share)
-
-  price <- import_price_monthly(g$where_sql, month_spine)
-
-  annual_shock <- monthly |>
-    group_by(country_code, year) |>
-    summarise(
-      shock_months_yr = as.integer(sum(shock, na.rm = TRUE)),
-      shock_flag      = as.integer(any(shock, na.rm = TRUE)),
-      .groups = "drop"
-    )
-
-  # Monthly: join supplier HHI, price, mirror share, grand total
-  import_monthly_list[[grp]] <- monthly |>
-    left_join(shhi,                 by = c("country_code", "year", "month")) |>
-    left_join(price,                by = c("country_code", "year", "month")) |>
-    left_join(mirror_import,        by = c("country_code", "year", "month")) |>
-    left_join(monthly_import_total, by = c("country_code", "year", "month")) |>
-    mutate(value_share = value_usd / grand_usd, commodity_group = grp) |>
-      mutate(
-    commodity_hhi = if_else(value_share < MIN_VALUE_SHARE, NA_real_, as.double(commodity_hhi)),
-    n_active_commodities = if_else(value_share < MIN_VALUE_SHARE, NA_real_, as.double(n_active_commodities)),
-    top_commodity_share = if_else(value_share < MIN_VALUE_SHARE, NA_real_, as.double(top_commodity_share)),
-    top3_commodity_share = if_else(value_share < MIN_VALUE_SHARE, NA_real_, as.double(top3_commodity_share)),
-    supplier_hhi = if_else(value_share < MIN_VALUE_SHARE, NA_real_, as.double(supplier_hhi)),
-    supplier_hhi_delta3 = if_else(value_share < MIN_VALUE_SHARE, NA_real_, as.double(supplier_hhi_delta3)),
-    n_suppliers = if_else(value_share < MIN_VALUE_SHARE, NA_real_, as.double(n_suppliers)),
-    top_supplier_share = if_else(value_share < MIN_VALUE_SHARE, NA_real_, as.double(top_supplier_share))
-  ) |>
-    select(-grand_usd)
-
-  # Annual
-  annual <- monthly_to_annual(monthly) |> add_ols_trend()
-
-  annual_shhi <- shhi |>
-    filter(month == 12) |>
-    select(country_code, year,
-           supplier_hhi, supplier_hhi_delta3, n_suppliers, top_supplier_share)
-
-  annual_price <- price |>
-    filter(month == 12) |>
-    select(country_code, year, price_avg_usd, price_yoy_pct, price_vol_cv)
-
-  annual_mirror_imp <- mirror_import |>
-    group_by(country_code, year) |>
-    summarise(mirror_share_annual = mean(mirror_share, na.rm = TRUE), .groups = "drop")
-
-  import_annual_list[[grp]] <- annual |>
-    left_join(annual_shhi,         by = c("country_code", "year")) |>
-    left_join(annual_price,        by = c("country_code", "year")) |>
-    left_join(annual_shock,        by = c("country_code", "year")) |>
-    left_join(annual_mirror_imp,   by = c("country_code", "year")) |>
-    left_join(annual_import_total, by = c("country_code", "year")) |>
-    mutate(value_share = value_usd / grand_usd, commodity_group = grp) |>
-      mutate(
-    commodity_hhi = if_else(value_share < MIN_VALUE_SHARE, NA_real_, as.double(commodity_hhi)),
-    n_active_commodities = if_else(value_share < MIN_VALUE_SHARE, NA_real_, as.double(n_active_commodities)),
-    top_commodity_share = if_else(value_share < MIN_VALUE_SHARE, NA_real_, as.double(top_commodity_share)),
-    top3_commodity_share = if_else(value_share < MIN_VALUE_SHARE, NA_real_, as.double(top3_commodity_share)),
-    supplier_hhi = if_else(value_share < MIN_VALUE_SHARE, NA_real_, as.double(supplier_hhi)),
-    supplier_hhi_delta3 = if_else(value_share < MIN_VALUE_SHARE, NA_real_, as.double(supplier_hhi_delta3)),
-    n_suppliers = if_else(value_share < MIN_VALUE_SHARE, NA_real_, as.double(n_suppliers)),
-    top_supplier_share = if_else(value_share < MIN_VALUE_SHARE, NA_real_, as.double(top_supplier_share))
-  ) |>
-    select(-grand_usd)
-}
-
-col_monthly_imp <- c(
-  "country_code", "year", "month", "commodity_group",
-  "value_usd", "value_share", "mirror_share",
-  "cv_unweighted", "cv_weighted", "cv_basket_wtd", "cv_basket_wb_share",
-  "commodity_hhi", "n_active_commodities", "top_commodity_share", "top3_commodity_share",
-  "var_05", "var_10", "cvar_05",
-  "max_drawdown", "current_drawdown", "neg_return_freq",
-  "supplier_hhi", "supplier_hhi_delta3", "n_suppliers", "top_supplier_share",
-  "price_avg_usd", "price_yoy_pct", "price_vol_cv",
-  "shock"
-)
-col_annual_imp <- c(
-  "country_code", "year", "commodity_group",
-  "value_usd", "value_share", "mirror_share_annual",
-  "cv_unweighted", "cv_weighted", "cv_basket_wtd", "cv_basket_wb_share",
-  "commodity_hhi", "n_active_commodities", "top_commodity_share", "top3_commodity_share",
-  "trend_slope", "trend_pct",
-  "var_05", "var_10", "cvar_05",
-  "max_drawdown", "current_drawdown", "neg_return_freq",
-  "supplier_hhi", "supplier_hhi_delta3", "n_suppliers", "top_supplier_share",
-  "price_avg_usd", "price_yoy_pct", "price_vol_cv",
-  "shock_months_yr", "shock_flag"
-)
-
-comtrade_import_groups_monthly <- bind_rows(import_monthly_list) |>
-  filter(year >= TS_START_YR) |>
-  select(all_of(col_monthly_imp))
-
-comtrade_import_groups_ts <- bind_rows(import_annual_list) |>
-  filter(year >= TS_START_YR) |>
-  select(all_of(col_annual_imp))
-
-write_silver(comtrade_import_groups_monthly, "comtrade_import_groups_monthly", con)
-write_silver(comtrade_import_groups_ts,      "comtrade_import_groups_ts",      con)
-
-# D2 IMPORT DIVERSITY TABLES
-# Pre-pivoted, direction-corrected wide tables for the D2 Bayesian model.
-# Computed here from already-built import group outputs so D2 scripts do
-# a single clean pull with no transformation work.
-#
-# diversity = 1 - supplier_hhi  (higher = more diversified = more resilient)
-# supplier_hhi from bilateral_hhi_monthly() is in [0, 1] (proportions squared).
-#
-# silver.d2_import_hhi_monthly  country-year-month  food + energy + cereal + fertilizer
-# silver.d2_import_hii_annual   country-year        food + energy + cereal + fertilizer
-message("--- Comtrade silver: building D2 import diversity tables ---")
-
-# Pivot both supplier_hhi and value_share to distinguish two NA types:
-#   value_share NA          -> no Comtrade record -> genuinely unknown -> NA
-#   value_share < threshold -> trivial trade exists -> no concentration -> 1.0
-# Countries with at least one record across all years for each group
-has_energy_history <- comtrade_import_groups_ts |>
-  filter(commodity_group == "energy", !is.na(value_share)) |>
-  distinct(country_code) |>
-  mutate(has_energy = TRUE)
-has_food_history <- comtrade_import_groups_ts |>
-  filter(commodity_group == "food", !is.na(value_share)) |>
-  distinct(country_code) |>
-  mutate(has_food = TRUE)
-has_cereal_history <- comtrade_import_groups_ts |>
-  filter(commodity_group == "cereal", !is.na(value_share)) |>
-  distinct(country_code) |>
-  mutate(has_cereal = TRUE)
-has_fertilizer_history <- comtrade_import_groups_ts |>
-  filter(commodity_group == "fertilizer", !is.na(value_share)) |>
-  distinct(country_code) |>
-  mutate(has_fertilizer = TRUE)
-
-# history flags computed once above -- used by both monthly and annual blocks
-d2_import_hhi_monthly <- comtrade_import_groups_monthly |>
-  filter(commodity_group %in% c("food", "energy", "cereal", "fertilizer")) |>
-  select(country_code, year, month, commodity_group, supplier_hhi, value_share) |>
-  pivot_wider(names_from = commodity_group,
-              values_from = c(supplier_hhi, value_share)) |>
-  left_join(has_energy_history,     by = "country_code") |>
-  left_join(has_food_history,       by = "country_code") |>
-  left_join(has_cereal_history,     by = "country_code") |>
-  left_join(has_fertilizer_history, by = "country_code") |>
-  mutate(
-    diversity_food = case_when(
-      value_share_food   < MIN_VALUE_SHARE ~ 1.0,
-      is.na(value_share_food) & is.na(has_food)    ~ 1.0,
-      is.na(value_share_food)              ~ NA_real_,
-      is.na(supplier_hhi_food)             ~ NA_real_,
-      TRUE                                 ~ 1 - supplier_hhi_food
-    ),
-    diversity_energy = case_when(
-      value_share_energy < MIN_VALUE_SHARE ~ 1.0,
-      is.na(value_share_energy) & is.na(has_energy)  ~ 1.0,
-      is.na(value_share_energy)            ~ NA_real_,
-      is.na(supplier_hhi_energy)           ~ NA_real_,
-      TRUE                                 ~ 1 - supplier_hhi_energy
-    ),
-    diversity_cereal = case_when(
-      value_share_cereal < MIN_VALUE_SHARE ~ 1.0,
-      is.na(value_share_cereal) & is.na(has_cereal)  ~ 1.0,
-      is.na(value_share_cereal)            ~ NA_real_,
-      is.na(supplier_hhi_cereal)           ~ NA_real_,
-      TRUE                                 ~ 1 - supplier_hhi_cereal
-    ),
-    diversity_fertilizer = case_when(
-      value_share_fertilizer < MIN_VALUE_SHARE ~ 1.0,
-      is.na(value_share_fertilizer) & is.na(has_fertilizer) ~ 1.0,
-      is.na(value_share_fertilizer)            ~ NA_real_,
-      is.na(supplier_hhi_fertilizer)           ~ NA_real_,
-      TRUE                                     ~ 1 - supplier_hhi_fertilizer
-    )
-  ) |>
-  select(country_code, year, month,
-         diversity_food, diversity_energy, diversity_cereal, diversity_fertilizer)
-
-write_silver(d2_import_hhi_monthly, "d2_import_hhi_monthly", con)
-
-# Annual: December snapshot of monthly rolling HHI for all four groups.
-
-d2_import_hhi_annual <- comtrade_import_groups_ts |>
-  filter(commodity_group %in% c("food", "energy", "cereal", "fertilizer")) |>
-  select(country_code, year, commodity_group, supplier_hhi, value_share) |>
-  pivot_wider(names_from = commodity_group,
-              values_from = c(supplier_hhi, value_share)) |>
-  left_join(has_energy_history,     by = "country_code") |>
-  left_join(has_food_history,       by = "country_code") |>
-  left_join(has_cereal_history,     by = "country_code") |>
-  left_join(has_fertilizer_history, by = "country_code") |>
-  mutate(
-    diversity_food = case_when(
-      value_share_food   < MIN_VALUE_SHARE ~ 1.0,          # trivial trade
-      is.na(value_share_food) & is.na(has_food)    ~ 1.0,  # never reported
-      is.na(value_share_food)              ~ NA_real_,     # gap in history
-      is.na(supplier_hhi_food)             ~ NA_real_,     # bilateral gap
-      TRUE                                 ~ 1 - supplier_hhi_food
-    ),
-    diversity_energy = case_when(
-      value_share_energy < MIN_VALUE_SHARE ~ 1.0,
-      is.na(value_share_energy) & is.na(has_energy)  ~ 1.0,
-      is.na(value_share_energy)            ~ NA_real_,
-      is.na(supplier_hhi_energy)           ~ NA_real_,
-      TRUE                                 ~ 1 - supplier_hhi_energy
-    ),
-    diversity_cereal = case_when(
-      value_share_cereal < MIN_VALUE_SHARE ~ 1.0,
-      is.na(value_share_cereal) & is.na(has_cereal)  ~ 1.0,
-      is.na(value_share_cereal)            ~ NA_real_,
-      is.na(supplier_hhi_cereal)           ~ NA_real_,
-      TRUE                                 ~ 1 - supplier_hhi_cereal
-    ),
-    diversity_fertilizer = case_when(
-      value_share_fertilizer < MIN_VALUE_SHARE ~ 1.0,
-      is.na(value_share_fertilizer) & is.na(has_fertilizer) ~ 1.0,
-      is.na(value_share_fertilizer)            ~ NA_real_,
-      is.na(supplier_hhi_fertilizer)           ~ NA_real_,
-      TRUE                                     ~ 1 - supplier_hhi_fertilizer
-    )
-  ) |>
-  select(country_code, year,
-         diversity_food, diversity_energy, diversity_cereal, diversity_fertilizer)
-
-write_silver(d2_import_hhi_annual, "d2_import_hhi_annual", con)
-
-# D3 EXPORT FRAGILITY TABLES
-# Pre-pivoted, direction-corrected wide tables for the D3 Bayesian model.
-# All three indicators derived from the pink_sheet export group -- the broadest
-# commodity lens for export revenue vulnerability.
-#
-# diversity_partner   = 1 - partner_hhi    (higher = buyers more diversified)
-# diversity_commodity = 1 - commodity_hhi  (higher = export basket more diversified)
-# export_independence = 1 - value_share    (higher = less reliant on pink-sheet exports)
-#
-# silver.d3_export_fragility_monthly  country-year-month
-# silver.d3_export_fragility_annual   country-year
-message("--- Comtrade silver: building D3 export fragility tables ---")
-
-d3_export_fragility_monthly <- comtrade_export_groups_monthly |>
-  filter(commodity_group == "pink_sheet") |>
-  select(country_code, year, month,
-         partner_hhi, commodity_hhi, value_share) |>
-  mutate(
-    # partner_hhi / commodity_hhi nulled upstream when value_share < MIN_VALUE_SHARE.
-    # Trivial pink_sheet exports = no concentration risk = 1.0, not unknown.
-    # Genuine gap (no bilateral data despite non-trivial value_share) stays NA.
-    diversity_partner   = case_when(
-      is.na(value_share)            ~ 1.0,
-      value_share < MIN_VALUE_SHARE ~ 1.0,
-      is.na(partner_hhi)            ~ NA_real_,
-      TRUE                          ~ 1 - partner_hhi
-    ),
-    diversity_commodity = case_when(
-      is.na(value_share)            ~ 1.0,
-      value_share < MIN_VALUE_SHARE ~ 1.0,
-      is.na(commodity_hhi)          ~ NA_real_,
-      TRUE                          ~ 1 - commodity_hhi
-    ),
-    export_independence = if_else(is.na(value_share), 1.0, 1 - value_share)
-  ) |>
-  select(country_code, year, month,
-         diversity_partner, diversity_commodity, export_independence)
-
-write_silver(d3_export_fragility_monthly, "d3_export_fragility_monthly", con)
-
-d3_export_fragility_annual <- comtrade_export_groups_ts |>
-  filter(commodity_group == "pink_sheet") |>
-  select(country_code, year,
-         partner_hhi, commodity_hhi, value_share) |>
-  mutate(
-    diversity_partner   = case_when(
-      is.na(value_share)            ~ 1.0,
-      value_share < MIN_VALUE_SHARE ~ 1.0,
-      is.na(partner_hhi)            ~ NA_real_,
-      TRUE                          ~ 1 - partner_hhi
-    ),
-    diversity_commodity = case_when(
-      is.na(value_share)            ~ 1.0,
-      value_share < MIN_VALUE_SHARE ~ 1.0,
-      is.na(commodity_hhi)          ~ NA_real_,
-      TRUE                          ~ 1 - commodity_hhi
-    ),
-    export_independence = if_else(is.na(value_share), 1.0, 1 - value_share)
-  ) |>
-  select(country_code, year,
-         diversity_partner, diversity_commodity, export_independence)
-
-write_silver(d3_export_fragility_annual, "d3_export_fragility_annual", con)
-
-# MONTHLY DISRUPTION INDICATORS -- D2 (food imports) + D3 (pink_sheet exports)
-#
-# These feed compute_bayes_d2_monthly.R and compute_bayes_d3_monthly.R.
-# HHI is retained in the group tables above for annual models and the
-# context layer; disruption indicators are the monthly signal layer.
-#
-# Same-month seasonal baseline: DuckDB window function over all prior years
-# for the same calendar month, with 1-year lag enforced via ROWS...1 PRECEDING.
-# This is equivalent to same_month_z() in R but runs entirely in DuckDB.
-#
-# silver.monthly_disruption_d2  country-year-month
-#   import_vol_anomaly_z       mean/SD z-score of food import value vs prior-year same months (winsorized +/-Z_CAP)
-#   import_vol_anomaly_z_r     robust z-score: same baseline, median/MAD instead of mean/SD
-#   import_basket_price_z      mean/SD z-score of WB-price-weighted food import basket vs prior years (winsorized)
-#   import_basket_price_z_r    robust z-score: same basket, median/MAD baseline
-#   partner_hhi_shift_3mo      3-month change in bilateral supplier HHI (acute shift)
-#   partner_hhi_shift_6mo      6-month change in bilateral supplier HHI (structural drift)
-#   n_major_suppliers          partners with trailing 12m share > 10%
-#   rupture_count              major suppliers with zero flows this month
-#   rupture_share              rupture_count / n_major_suppliers (0-1)
-#
-# silver.monthly_disruption_d3  country-year-month
-#   export_vol_anomaly_z       mean/SD z-score of pink_sheet export value vs prior years (winsorized +/-Z_CAP)
-#   export_vol_anomaly_z_r     robust z-score: same baseline, median/MAD instead of mean/SD
-#   export_basket_price_z      mean/SD z-score of WB-price-weighted export basket vs prior years (winsorized)
-#   export_basket_price_z_r    robust z-score: same basket, median/MAD baseline
-#   cv_basket_wtd              Morgan-Reinhardt weighted basket price vol: SD of 3-month
-#                              smoothed monthly log price first differences, 12-month window
-#                              lagged 1 month, weighted by lagged export/import value shares
-message("--- Comtrade silver: monthly disruption indicators ---")
-
-# D2 -- IMPORT DISRUPTION (food + energy, six indicators)
-#
-# Replaces prior single-category approach with separate food and energy signals:
-#   food_vol_anomaly_z       z-score of food import value vs same-month baseline
-#   food_price_z             z-score of WB-price-weighted food import basket
-#   energy_price_z is excluded -- only 53% coverage; energy volatility captured by energy_cv_basket_wtd
-#   food_cv_basket_wtd       Morgan-Reinhardt weighted price vol -- food imports
-#   energy_cv_basket_wtd     Morgan-Reinhardt weighted price vol -- energy imports
-#   fertilizer_cv_basket_wtd Morgan-Reinhardt weighted price vol -- fertilizer imports
-#
-# Vol/price z-scores use same-month seasonal baseline; winsorized at +/-Z_CAP.
-# Basket volatility pulled from pre-computed import_monthly_list.
-# Helper: volume anomaly z-score for a given category SQL filter
-vol_anomaly_sql <- function(category_sql, output_col) {
-  dbGetQuery(con, glue("
-    WITH monthly AS (
-      SELECT t.iso3c AS country_code, t.yr AS year, t.mon AS month,
-             SUM(t.constant_value_2024) AS value_usd
-      FROM comtrade_raw t
-      LEFT JOIN bronze.cmd_meta m ON t.cmd_code = m.cmd_code
-      WHERE t.flow_desc = 'Import' AND t.constant_value_2024 > 0
-        AND {category_sql}
-      GROUP BY t.iso3c, t.yr, t.mon
-    ),
-    stats AS (
-      SELECT country_code, year, month, value_usd,
-        AVG(value_usd)         OVER (PARTITION BY country_code, month
-                                     ORDER BY year
-                                     ROWS BETWEEN UNBOUNDED PRECEDING AND 1 PRECEDING) AS baseline_mean,
-        STDDEV_SAMP(value_usd) OVER (PARTITION BY country_code, month
-                                     ORDER BY year
-                                     ROWS BETWEEN UNBOUNDED PRECEDING AND 1 PRECEDING) AS baseline_sd,
-        COUNT(value_usd)       OVER (PARTITION BY country_code, month
-                                     ORDER BY year
-                                     ROWS BETWEEN UNBOUNDED PRECEDING AND 1 PRECEDING) AS n_prior
-      FROM monthly
-    )
-    SELECT country_code, year, month,
-      CASE WHEN n_prior >= {BASELINE_MIN_N} AND baseline_sd > 0
-           THEN (value_usd - baseline_mean) / baseline_sd
-           ELSE NULL END AS {output_col}
-    FROM stats
-    ORDER BY country_code, year, month
-  ")) |>
-    as_tibble() |>
-    mutate(across(all_of(output_col), ~ pmax(-Z_CAP, pmin(Z_CAP, .x))))
-}
-
-# Helper: WB-price-weighted basket price z-score for a given category SQL filter
-basket_price_sql <- function(category_sql, output_col) {
-  dbGetQuery(con, glue("
-    WITH commodity_monthly AS (
-      SELECT t.iso3c AS country_code, t.yr AS year, t.mon AS month,
-             m.commodity_name,
-             SUM(t.constant_value_2024) AS value_usd
-      FROM comtrade_raw t
-      LEFT JOIN bronze.cmd_meta m ON t.cmd_code = m.cmd_code
-      WHERE t.flow_desc = 'Import' AND t.constant_value_2024 > 0
-        AND {category_sql}
-        AND t.constant_value_2024 >= {CMD_MIN_USD} / 12.0
-      GROUP BY t.iso3c, t.yr, t.mon, m.commodity_name
-    ),
-    wb_prices AS (
-      SELECT m.commodity_name, p.yr AS year, p.mon AS month,
-             AVG(p.price_wb) AS price_wb
-      FROM bronze.price_lookup p
-      JOIN bronze.cmd_meta m USING (cmd_code)
-      WHERE p.price_wb IS NOT NULL AND p.price_wb > 0
-      GROUP BY m.commodity_name, p.yr, p.mon
-    ),
-    r12_shares AS (
-      SELECT c.country_code, c.commodity_name, c.year, c.month,
-             w.price_wb,
-        SUM(c.value_usd) OVER (PARTITION BY c.country_code, c.commodity_name
-                               ORDER BY c.year * 12 + c.month
-                               ROWS BETWEEN 11 PRECEDING AND CURRENT ROW) AS r12_value
-      FROM commodity_monthly c
-      LEFT JOIN wb_prices w ON c.commodity_name = w.commodity_name
-                            AND c.year = w.year AND c.month = w.month
-    ),
-    country_r12 AS (
-      SELECT country_code, year, month, SUM(r12_value) AS r12_total
-      FROM r12_shares GROUP BY country_code, year, month
-    ),
-    basket AS (
-      SELECT r.country_code, r.year, r.month,
-        SUM(r.price_wb * r.r12_value / NULLIF(c.r12_total, 0)) AS basket_price
-      FROM r12_shares r JOIN country_r12 c USING (country_code, year, month)
-      WHERE r.price_wb IS NOT NULL
-      GROUP BY r.country_code, r.year, r.month
-    ),
-    stats AS (
-      SELECT country_code, year, month, basket_price,
-        AVG(basket_price)         OVER (PARTITION BY country_code, month
-                                        ORDER BY year
-                                        ROWS BETWEEN UNBOUNDED PRECEDING AND 1 PRECEDING) AS baseline_mean,
-        STDDEV_SAMP(basket_price) OVER (PARTITION BY country_code, month
-                                        ORDER BY year
-                                        ROWS BETWEEN UNBOUNDED PRECEDING AND 1 PRECEDING) AS baseline_sd,
-        COUNT(basket_price)       OVER (PARTITION BY country_code, month
-                                        ORDER BY year
-                                        ROWS BETWEEN UNBOUNDED PRECEDING AND 1 PRECEDING) AS n_prior
-      FROM basket
-    )
-    SELECT country_code, year, month,
-      CASE WHEN n_prior >= {BASELINE_MIN_N} AND baseline_sd > 0
-           THEN (basket_price - baseline_mean) / baseline_sd
-           ELSE NULL END AS {output_col}
-    FROM stats
-    ORDER BY country_code, year, month
-  ")) |>
-    as_tibble() |>
-    mutate(across(all_of(output_col), ~ pmax(-Z_CAP, pmin(Z_CAP, .x))))
-}
-
-# -- D2.1/D2.2 Food volume and price anomalies ---------------------------------
-message("  [D2] food import volume anomaly...")
-food_vol_anom <- vol_anomaly_sql("t.category = 'Food'", "food_vol_anomaly_z")
-
-message("  [D2] food import basket price shock...")
-food_price_z  <- basket_price_sql("t.category = 'Food'", "food_price_z")
-
-# -- D2.3 Energy price anomaly -------------------------------------------------
-# -- D2.5/D2.6 Basket price volatility (Morgan-Reinhardt) ----------------------
-# cv_basket_wtd already computed by compute_group_monthly for food and fertilizer.
-# Pull directly from import_monthly_list -- no recomputation needed.
-message("  [D2] food and fertilizer basket price volatility...")
-
-food_cv <- import_monthly_list[["food"]] |>
-  select(country_code, year, month, food_cv_basket_wtd = cv_basket_wtd)
-
-energy_cv <- import_monthly_list[["energy"]] |>
-  select(country_code, year, month, energy_cv_basket_wtd = cv_basket_wtd)
-
-fertilizer_cv <- import_monthly_list[["fertilizer"]] |>
-  select(country_code, year, month, fertilizer_cv_basket_wtd = cv_basket_wtd)
-
-# -- D2 join and write ---------------------------------------------------------
-
-spine_d2 <- bind_rows(
-  food_vol_anom |> select(country_code, year, month),
-  food_price_z  |> select(country_code, year, month),
-  food_cv        |> select(country_code, year, month),
-  energy_cv      |> select(country_code, year, month),
-  fertilizer_cv  |> select(country_code, year, month)
-) |> distinct()
-
-monthly_disruption_d2 <- spine_d2 |>
-  left_join(food_vol_anom,  by = c("country_code", "year", "month")) |>
-  left_join(food_price_z,   by = c("country_code", "year", "month")) |>
-  left_join(food_cv,        by = c("country_code", "year", "month")) |>
-  left_join(energy_cv,      by = c("country_code", "year", "month")) |>
-  left_join(fertilizer_cv,  by = c("country_code", "year", "month")) |>
-  filter(year >= TS_START_YR) |>
-  arrange(country_code, year, month)
-
-write_silver(monthly_disruption_d2, "monthly_disruption_d2", con)
-
-# D3 -- PINK SHEET EXPORT DISRUPTION
-# -- D3.1 Volume anomaly -------------------------------------------------------
-
-message("  [D3] pink_sheet export volume anomaly...")
-
-vol_anom_d3 <- dbGetQuery(con, glue("
-  WITH monthly AS (
-    SELECT t.iso3c AS country_code, t.yr AS year, t.mon AS month,
-           SUM(t.constant_value_2024) AS value_usd
-    FROM comtrade_raw t
-    LEFT JOIN bronze.cmd_meta m ON t.cmd_code = m.cmd_code
-    WHERE t.flow_desc = 'Export' AND t.constant_value_2024 > 0
-      AND COALESCE(m.pink_sheet, 0) = 1
-    GROUP BY t.iso3c, t.yr, t.mon
-  ),
-  stats AS (
-    SELECT country_code, year, month, value_usd,
-      AVG(value_usd)    OVER (PARTITION BY country_code, month
-                              ORDER BY year
-                              ROWS BETWEEN UNBOUNDED PRECEDING AND 1 PRECEDING) AS baseline_mean,
-      STDDEV_SAMP(value_usd) OVER (PARTITION BY country_code, month
-                              ORDER BY year
-                              ROWS BETWEEN UNBOUNDED PRECEDING AND 1 PRECEDING) AS baseline_sd,
-      COUNT(value_usd)  OVER (PARTITION BY country_code, month
-                              ORDER BY year
-                              ROWS BETWEEN UNBOUNDED PRECEDING AND 1 PRECEDING) AS n_prior
-    FROM monthly
+  ren <- c(supplier_hhi = "partner_hhi", supplier_hhi_delta3 = "partner_hhi_delta3",
+           n_suppliers = "n_partners", top_supplier_share = "top_partner_share")
+  supplier_cols <- if (flow == "Import")
+    c("partner_hhi", "partner_hhi_delta3", "n_partners", "top_partner_share") else character()
+  cols_m <- c("country_code", "year", "month", "commodity_group", "value_usd", "value_share",
+              "mirror_share", "cv_unweighted", "cv_weighted", "cv_basket_wtd", "cv_basket_coverage",
+              "cv_basket_wb_share", "n_active_commodities", "top_commodity_share",
+              "top3_commodity_share", "var_05", "var_10", "cvar_05", "max_drawdown",
+              "current_drawdown", "neg_return_freq", supplier_cols, "uv_index", "uv_index_yoy_pct",
+              "uv_index_vol_12m", "uv_index_coverage", "shock")
+  cols_a <- c(setdiff(cols_m, c("month", "mirror_share", "shock")),
+              "mirror_share_annual", "months_in_year", "snapshot_month",
+              "trend_slope", "trend_pct", "shock_months_yr", "shock_flag")
+  list(
+    monthly = bind_rows(out_m) |> filter(year >= TS_START_YR) |> select(all_of(cols_m)) |>
+      rename(any_of(ren)) |> arrange(country_code, commodity_group, year, month),
+    annual  = bind_rows(out_a) |> filter(year >= TS_START_YR) |> select(all_of(cols_a)) |>
+      rename(any_of(ren)) |> arrange(country_code, commodity_group, year)
   )
-  SELECT country_code, year, month, value_usd,
-    CASE WHEN n_prior >= {BASELINE_MIN_N} AND baseline_sd > 0
-         THEN (value_usd - baseline_mean) / baseline_sd
-         ELSE NULL END AS export_vol_anomaly_z
-  FROM stats
-  ORDER BY country_code, year, month
-")) |>
-  as_tibble() |>
-  mutate(export_vol_anomaly_z = pmax(-Z_CAP, pmin(Z_CAP, export_vol_anomaly_z))) |>
-  add_robust_z("value_usd", "export_vol_anomaly_z_r") |>
-  select(-value_usd)
+}
 
-# -- D3.2 Export basket price shock --------------------------------------------
+exp_tables <- build_flow("Export")
+write_silver(exp_tables$monthly, "comtrade_export_groups_monthly", con)
+write_silver(exp_tables$annual,  "comtrade_export_groups_ts",      con)
 
-message("  [D3] pink_sheet export basket price shock...")
+imp_tables <- build_flow("Import")
+write_silver(imp_tables$monthly, "comtrade_import_groups_monthly", con)
+write_silver(imp_tables$annual,  "comtrade_import_groups_ts",      con)
 
-basket_price_d3 <- dbGetQuery(con, glue("
-  -- Uses WB Pink Sheet world prices (price_wb) weighted by each country's
-  -- rolling 12m export shares. Avoids Comtrade implied unit price noise
-  -- (value/qty) which produces extreme z-scores for sparse exporters.
-  WITH commodity_monthly AS (
-    SELECT t.iso3c AS country_code, t.yr AS year, t.mon AS month,
-           m.commodity_name,
-           SUM(t.constant_value_2024) AS value_usd
-    FROM comtrade_raw t
-    LEFT JOIN bronze.cmd_meta m ON t.cmd_code = m.cmd_code
-    WHERE t.flow_desc = 'Export' AND t.constant_value_2024 > 0
-      AND COALESCE(m.pink_sheet, 0) = 1
-      AND t.constant_value_2024 >= {CMD_MIN_USD} / 12.0
-    GROUP BY t.iso3c, t.yr, t.mon, m.commodity_name
+# -- Anomalies: value and world-price basket, every group and flow ---------------
+
+message("--- Comtrade silver: anomalies ---")
+
+# Group trade by code and month
+dbExecute(con, paste(
+  "CREATE OR REPLACE TEMP TABLE anom_trade AS",
+  paste(sprintf(
+    "SELECT iso3c, flow_desc, '%s' AS commodity_group, cmd_code, mi, value_usd
+     FROM bronze.comtrade_code_monthly WHERE %s", names(GROUPS), map_chr(GROUPS, "sql")),
+    collapse = " UNION ALL ")))
+
+# World-price basket input: a code stays in the basket in the month it trades
+# and the 12 after (weights look back 12 months), in months it has a world
+# price, up to the country-flow's last month with data
+dbExecute(con, "
+  CREATE OR REPLACE TEMP TABLE anom_price_in AS
+  WITH last_m AS (
+    SELECT iso3c, flow_desc, MAX(mi) AS last_mi FROM bronze.comtrade_code_monthly GROUP BY ALL
   ),
-  -- WB world price per commodity-month (country-invariant)
-  wb_prices AS (
-    SELECT m.commodity_name, p.yr AS year, p.mon AS month,
-           AVG(p.price_wb) AS price_wb
-    FROM bronze.price_lookup p
-    JOIN bronze.cmd_meta m USING (cmd_code)
-    WHERE p.price_wb IS NOT NULL AND p.price_wb > 0
-    GROUP BY m.commodity_name, p.yr, p.mon
+  ex AS (
+    SELECT DISTINCT a.iso3c, a.flow_desc, a.commodity_group, a.cmd_code, a.mi + r.k AS mi
+    FROM anom_trade a
+    CROSS JOIN (SELECT range AS k FROM range(13)) r
+    JOIN last_m l ON l.iso3c = a.iso3c AND l.flow_desc = a.flow_desc
+    WHERE a.mi + r.k <= l.last_mi
   ),
-  r12_shares AS (
-    SELECT c.country_code, c.commodity_name, c.year, c.month,
-           w.price_wb,
-      SUM(c.value_usd) OVER (PARTITION BY c.country_code, c.commodity_name
-                             ORDER BY c.year * 12 + c.month
-                             ROWS BETWEEN 11 PRECEDING AND CURRENT ROW) AS r12_value
-    FROM commodity_monthly c
-    LEFT JOIN wb_prices w ON c.commodity_name = w.commodity_name
-                          AND c.year = w.year AND c.month = w.month
+  px AS (
+    SELECT cmd_code, yr * 12 + mon - 1 AS mi, AVG(price_wb) AS price
+    FROM bronze.price_lookup WHERE price_wb > 0 GROUP BY ALL
   ),
-  country_r12 AS (
-    SELECT country_code, year, month, SUM(r12_value) AS r12_total
-    FROM r12_shares GROUP BY country_code, year, month
-  ),
-  basket AS (
-    SELECT r.country_code, r.year, r.month,
-      SUM(r.price_wb * r.r12_value / NULLIF(c.r12_total, 0)) AS basket_price
-    FROM r12_shares r JOIN country_r12 c USING (country_code, year, month)
-    WHERE r.price_wb IS NOT NULL
-    GROUP BY r.country_code, r.year, r.month
-  ),
-  stats AS (
-    SELECT country_code, year, month, basket_price,
-      AVG(basket_price)    OVER (PARTITION BY country_code, month
-                                 ORDER BY year
-                                 ROWS BETWEEN UNBOUNDED PRECEDING AND 1 PRECEDING) AS baseline_mean,
-      STDDEV_SAMP(basket_price) OVER (PARTITION BY country_code, month
-                                 ORDER BY year
-                                 ROWS BETWEEN UNBOUNDED PRECEDING AND 1 PRECEDING) AS baseline_sd,
-      COUNT(basket_price)  OVER (PARTITION BY country_code, month
-                                 ORDER BY year
-                                 ROWS BETWEEN UNBOUNDED PRECEDING AND 1 PRECEDING) AS n_prior
-    FROM basket
+  tr AS (
+    SELECT iso3c, flow_desc, commodity_group, cmd_code, mi, SUM(value_usd) AS value_usd
+    FROM anom_trade GROUP BY ALL
   )
-  SELECT country_code, year, month, basket_price,
-    CASE WHEN n_prior >= {BASELINE_MIN_N} AND baseline_sd > 0
-         THEN (basket_price - baseline_mean) / baseline_sd
-         ELSE NULL END AS export_basket_price_z
-  FROM stats
-  ORDER BY country_code, year, month
-")) |>
-  as_tibble() |>
-  mutate(export_basket_price_z = pmax(-Z_CAP, pmin(Z_CAP, export_basket_price_z))) |>
-  add_robust_z("basket_price", "export_basket_price_z_r") |>
-  select(-basket_price)
+  SELECT e.iso3c, e.flow_desc, e.commodity_group, e.cmd_code, e.mi,
+         COALESCE(t.value_usd, 0) AS value_usd, p.price AS value_kg, 1.0 AS kg
+  FROM ex e
+  JOIN px p ON p.cmd_code = e.cmd_code AND p.mi = e.mi
+  LEFT JOIN tr t ON t.iso3c = e.iso3c AND t.flow_desc = e.flow_desc
+                AND t.commodity_group = e.commodity_group AND t.cmd_code = e.cmd_code AND t.mi = e.mi
+")
+price_idx <- compute_uv_index(con, "anom_price_in", c("iso3c", "flow_desc", "commodity_group")) |>
+  transmute(country_code = iso3c, year, month, flow_desc, commodity_group, price_index = uv_index)
 
-# -- D3.3 Basket price volatility (Morgan-Reinhardt weighted SD) ---------------
-# Pull cv_basket_wtd from pink_sheet export groups already computed above.
-# Replaces the 6m rolling CV measures (export_revenue_cv_6mo, export_price_cv_6mo)
-# with the theoretically grounded 12m log-price-change volatility measure.
+z_sql <- function(value_sql, col) glue("
+  WITH s AS (
+    SELECT *,
+      AVG(v)         OVER w AS m, STDDEV_SAMP(v) OVER w AS sd, COUNT(v) OVER w AS n_prior
+    FROM ({value_sql})
+    WINDOW w AS (PARTITION BY country_code, flow_desc, commodity_group, month
+                 ORDER BY year ROWS BETWEEN UNBOUNDED PRECEDING AND 1 PRECEDING)
+  )
+  SELECT country_code, year, month, flow_desc, commodity_group, v AS {col},
+         CASE WHEN n_prior >= {BASELINE_MIN_N} AND sd > 0
+              THEN GREATEST(-{Z_CAP}, LEAST({Z_CAP}, (v - m) / sd)) END AS {col}_z
+  FROM s")
 
-message("  [D3] basket price volatility (cv_basket_wtd from pink_sheet exports)...")
+value_z <- dbGetQuery(con, z_sql("
+  SELECT iso3c AS country_code, CAST(FLOOR(mi / 12) AS INTEGER) AS year,
+         CAST(mi % 12 + 1 AS INTEGER) AS month, flow_desc, commodity_group, SUM(value_usd) AS v
+  FROM anom_trade GROUP BY ALL HAVING SUM(value_usd) > 0", "value")) |> as_tibble()
 
-cv_basket_d3 <- export_monthly_list[["pink_sheet"]] |>
-  select(country_code, year, month, cv_basket_wtd)
+dbWriteTable(con, "price_idx_tmp", price_idx, overwrite = TRUE, temporary = TRUE)
+price_z <- dbGetQuery(con, z_sql("
+  SELECT country_code, year, month, flow_desc, commodity_group, price_index AS v FROM price_idx_tmp",
+  "price_index")) |> as_tibble()
 
-# -- D3 join and write ---------------------------------------------------------
-
-spine_d3 <- bind_rows(
-  vol_anom_d3    |> select(country_code, year, month),
-  basket_price_d3 |> select(country_code, year, month),
-  cv_basket_d3   |> select(country_code, year, month)
-) |> distinct()
-
-monthly_disruption_d3 <- spine_d3 |>
-  left_join(vol_anom_d3,     by = c("country_code", "year", "month")) |>
-  left_join(basket_price_d3, by = c("country_code", "year", "month")) |>
-  left_join(cv_basket_d3,    by = c("country_code", "year", "month")) |>
+keys <- c("country_code", "flow_desc", "commodity_group")
+anomalies <- value_z |>
+  add_robust_z("value", "value_anomaly_z_r", keys) |>
+  rename(value_usd = value, value_anomaly_z = value_z) |>
+  full_join(price_z |>
+              add_robust_z("price_index", "price_anomaly_z_r", keys) |>
+              rename(price_anomaly_z = price_index_z),
+            by = c(keys, "year", "month")) |>
   filter(year >= TS_START_YR) |>
-  arrange(country_code, year, month)
+  select(country_code, year, month, flow_desc, commodity_group, value_usd,
+         value_anomaly_z, value_anomaly_z_r, price_index, price_anomaly_z, price_anomaly_z_r) |>
+  arrange(country_code, flow_desc, commodity_group, year, month)
+write_silver(anomalies, "comtrade_anomalies_monthly", con)
 
-write_silver(monthly_disruption_d3, "monthly_disruption_d3", con)
+# -- Retired tables and cleanup ------------------------------------------------------
 
-# -- Cleanup -----------------------------------------------------------------
+drop_tables(con, "silver", c("d2_import_hhi_monthly", "d2_import_hhi_annual",
+                             "d3_export_fragility_monthly", "d3_export_fragility_annual",
+                             "monthly_disruption_d2", "monthly_disruption_d3",
+                             "bilateral_category_shares"))
+dbExecute(con, "DROP VIEW IF EXISTS uv_group_in")
+dbExecute(con, "DROP VIEW IF EXISTS uv_sub_in")
+for (t in c("anom_trade", "anom_price_in", "price_idx_tmp")) dbExecute(con, sprintf("DROP TABLE IF EXISTS %s", t))
 
-dbExecute(con, "DROP VIEW IF EXISTS comtrade_raw")
-
-# -- Summary -----------------------------------------------------------------
-
-recent_yr <- max(comtrade_export_groups_ts$year, na.rm = TRUE)
+# -- Summary -------------------------------------------------------------------
 
 message("--- Comtrade silver complete ---")
-for (tbl in list(
-  list(name = "comtrade_export_groups_monthly", df = comtrade_export_groups_monthly),
-  list(name = "comtrade_export_groups_ts",      df = comtrade_export_groups_ts),
-  list(name = "comtrade_import_groups_monthly", df = comtrade_import_groups_monthly),
-  list(name = "comtrade_import_groups_ts",      df = comtrade_import_groups_ts),
-  list(name = "monthly_disruption_d2",          df = monthly_disruption_d2),
-  list(name = "monthly_disruption_d3",          df = monthly_disruption_d3)
-)) {
-  message(sprintf("  %-42s %d rows | %d countries | years %d-%d",
-    tbl$name, nrow(tbl$df), n_distinct(tbl$df$country_code),
-    min(tbl$df$year, na.rm = TRUE), max(tbl$df$year, na.rm = TRUE)))
-}
-
-# Mirror share summary: flag countries with high mirroring
-high_mirror <- comtrade_export_groups_ts |>
-  filter(year == recent_yr, commodity_group == "pink_sheet",
-         !is.na(mirror_share_annual), mirror_share_annual > 0.5) |>
-  arrange(desc(mirror_share_annual)) |>
-  select(country_code, mirror_share_annual) |>
-  head(10)
-message(sprintf("  High mirror share (>50%%) in %d, pink_sheet exports:", recent_yr))
-print(high_mirror)
-
-# Top export concentrators per group (annual)
-walk(names(GROUPS), \(grp) {
-  top <- comtrade_export_groups_ts |>
-    filter(year == recent_yr, commodity_group == grp, !is.na(commodity_hhi)) |>
-    arrange(desc(commodity_hhi)) |>
-    select(country_code, commodity_hhi, value_share, cv_weighted) |>
-    head(5)
-  message(sprintf("  Top %s export concentrators (%d):", grp, recent_yr))
-  print(top)
-})
-
-# Import shocks this year
-shock_summary <- comtrade_import_groups_ts |>
-  filter(year == recent_yr, shock_flag == 1L) |>
-  count(commodity_group, name = "n_countries") |>
-  arrange(desc(n_countries))
-message(sprintf("  Import shocks active in %d:", recent_yr))
-print(shock_summary)
-
-# Disruption signal check: confirm indicators have meaningful variation
-report_z <- function(prefix, col, v) {
-  nn <- mean(!is.na(v)) * 100
-  if (endsWith(col, "_r")) {
-    # Robust z: median |z| and p95 are more informative than SD
-    med_abs <- median(abs(v), na.rm = TRUE)
-    p95     <- quantile(abs(v), 0.95, na.rm = TRUE)
-    message(sprintf("  %s %-32s non-null: %.0f%% | med|z|: %.3f | p95|z|: %.3f",
-      prefix, col, nn, med_abs, p95))
-  } else {
-    message(sprintf("  %s %-32s non-null: %.0f%% | SD: %.3f",
-      prefix, col, nn, sd(v, na.rm = TRUE)))
-  }
-}
-
-for (col in c("food_vol_anomaly_z", "food_price_z",
-              "food_cv_basket_wtd", "energy_cv_basket_wtd", "fertilizer_cv_basket_wtd")) {
-  report_z("D2", col, monthly_disruption_d2[[col]])
-}
-for (col in c("export_vol_anomaly_z", "export_vol_anomaly_z_r",
-              "export_basket_price_z", "export_basket_price_z_r",
-              "cv_basket_wtd")) {
-  report_z("D3", col, monthly_disruption_d3[[col]])
+for (nm in c("comtrade_export_groups_monthly", "comtrade_import_groups_monthly",
+             "comtrade_export_groups_ts", "comtrade_import_groups_ts",
+             "comtrade_unit_value_index_monthly", "comtrade_anomalies_monthly")) {
+  s <- dbGetQuery(con, sprintf(
+    "SELECT COUNT(*) n, COUNT(DISTINCT country_code) c, MIN(year) y0, MAX(year) y1 FROM silver.%s", nm))
+  message(sprintf("  %-38s %9s rows | %d countries | %d-%d", nm, format(s$n, big.mark = ","), s$c, s$y0, s$y1))
 }

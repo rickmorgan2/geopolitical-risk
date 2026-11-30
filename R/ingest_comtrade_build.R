@@ -83,8 +83,8 @@ build_read_csv <- function(file_path) {
   }
   clean |>
     mutate(
-      across(c(yr, mon, qty_comtrade, net_wgt_comtrade, cifvalue, fobvalue, primary_value),
-             as.numeric),
+      across(c(yr, mon), as.integer),
+      across(c(qty_comtrade, net_wgt_comtrade, cifvalue, fobvalue, primary_value), as.numeric),
       qty_unit_code        = as.integer(qty_unit_code),
       cmd_code             = leading_zero_cmd_codes(sub("[.]0+$", "", cmd_code)),
       is_qty_estimated     = build_flag(raw[["is_qty_estimated"]]),
@@ -183,9 +183,13 @@ build_partition_keys <- function(parquet_dir) {
   tibble(iso3c = m[, 2], yr = as.integer(m[, 3])) |> filter(!is.na(iso3c))
 }
 
-# Write a batch through the staging folder
+# Write a batch through the staging folder. yr and mon are written as
+# integers, as the price step writes them: a build leaves partitions it didn't
+# touch in place, arrow can't open a dataset whose files disagree on a
+# column's type, and DuckDB's union_by_name widens an int/double mix to double.
 build_write <- function(df, parquet_dir) {
   if (is.null(df) || nrow(df) == 0) return(0L)
+  df <- mutate(df, across(any_of(c("yr", "mon")), as.integer))
   staging <- paste0(parquet_dir, "_staging")
   unlink(staging, recursive = TRUE)
   write_dataset(df, staging, partitioning = c("iso3c", "yr"), format = "parquet",

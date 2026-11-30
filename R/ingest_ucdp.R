@@ -1,15 +1,14 @@
 # ingest_ucdp.R
 # ------------------------------------------------------------------------------
-# Outcome data for the conflict forecasts (D-018): UCDP organized violence per
-# country-month and violence type.
+# UCDP organized violence per country-month and violence type (D-018).
 #
 # Sources -- public downloads (the UCDP API now requires an access token):
 #   GED, final, annual        downloads/ged/ged{XY}-csv.zip      (UCDP_GED_VERSION)
 #   Candidate, monthly        downloads/candidateged/GEDEvent_v{YY}_0_{M}.csv
 #     Release v{YY}_0_{M} holds the events dated in month M of 20YY (~98%) plus a
 #     few late additions for earlier months, published early the next month.
-#     Releases from UCDP_CANDIDATE_FIRST_YEAR on are kept: they rebuild what was
-#     known at each point in time for backtests (D-021).
+#     Releases from UCDP_CANDIDATE_FIRST_YEAR on are kept, so what was known at
+#     each point in time can be rebuilt (D-021).
 #   Candidate, year to date   downloads/candidateged/GEDEvent_v{YY}_01_{YY}_{MM}.csv
 #     UCDP's revised state of a year after GED's last year; it adds and drops
 #     events relative to the monthly releases.
@@ -25,7 +24,7 @@
 #
 # Conventions: an event counts in the month of its date_start. Countries map from
 # UCDP's Gleditsch-Ward country_id to iso3c through bronze.country_frame (gwcode).
-# Expects: `con` from run_pipeline.R and the UCDP_* values in config.R.
+# Expects: `con` and config.R (UCDP_* values, shared writers).
 # ------------------------------------------------------------------------------
 
 library(DBI)
@@ -208,22 +207,6 @@ aggregate_country_month <- function(events, countries, first_month, last_month,
     mutate(across(c(fatalities_best, fatalities_low, fatalities_high, n_events),
                   \(x) coalesce(as.integer(x), 0L)),
            source = source, source_version = source_version)
-}
-
-# -- Writers -------------------------------------------------------------------
-
-write_bronze <- function(df, table_name, con) {
-  df <- mutate(df, pull_ts = Sys.time())
-  dbExecute(con, "CREATE SCHEMA IF NOT EXISTS bronze")
-  dbWriteTable(con, DBI::Id(schema = "bronze", table = table_name), df, overwrite = TRUE)
-  message(sprintf("  [bronze.%s] %d rows written", table_name, nrow(df)))
-}
-
-write_silver <- function(df, table_name, con) {
-  df <- mutate(df, transform_ts = Sys.time())
-  dbExecute(con, "CREATE SCHEMA IF NOT EXISTS silver")
-  dbWriteTable(con, DBI::Id(schema = "silver", table = table_name), df, overwrite = TRUE)
-  message(sprintf("  [silver.%s] %d rows written", table_name, nrow(df)))
 }
 
 # -- Run -----------------------------------------------------------------------

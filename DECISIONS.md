@@ -182,14 +182,14 @@ Newest entries at the bottom. Reference them by ID (e.g. D-003) in code comments
   - Each forecast is a full predictive distribution. The probabilities of 1+, 25+ and 100+ deaths are derived from it.
   - Horizons run from 1 to 36 months.
   - Grid-level forecasts are out of scope for now.
-- **Context:** ACLED's license rules it out. Unrest, coups, sovereign distress and food crises are deferred. Design doc: https://claude.ai/artifact/NENMJC2hgoaRMhU16RCQP1
+- **Context:** ACLED's license rules it out. Unrest, coups, sovereign distress and food crises are deferred. Design doc: https://claude.ai/artifact/NENMJC2hgoaRMhU16RCQP1 (now `docs/design_doc.md`)
 - **Consequences:**
   - Tiers and composite risk scores stop being headline outputs (see D-011).
   - Outcome data come from final UCDP GED plus the monthly UCDP Candidate releases.
 
 ## D-019 — ViEWS as input and benchmark
 - **Date:** 2026-11-20
-- **Status:** Accepted. Reconfirmed by the owner on 2026-11-25 ("use the ViEWS data"). ViEWS publishes no data license; the owner settles terms with the ViEWS team (D-037).
+- **Status:** Accepted. Reconfirmed by the owner on 2026-11-25 ("use the ViEWS data"). ViEWS publishes no data license; the owner settles terms with the ViEWS team (D-037). On 2026-11-27: "use the ViEWS data as needed, fair use." Written terms still come before any sale (D-037).
 - **Decision:**
   - ViEWS's forecast for the same violence type and horizon enters the model with an estimated weight. A history-only fallback covers months without it.
   - Each forecast records which ViEWS run fed it.
@@ -271,7 +271,7 @@ Newest entries at the bottom. Reference them by ID (e.g. D-003) in code comments
 
 ## D-024 — Dashboard name: Pressure Points
 - **Date:** 2026-11-21
-- **Status:** Accepted for now; the owner may revisit it. Supersedes D-002. Applied 2026-11-23 to the app (text wordmark, About panel), the indicator guide and the stylesheet; committed 2026-11-23.
+- **Status:** Accepted for now; the owner may revisit it. Supersedes D-002. Applied 2026-11-23 to the app (text wordmark, About panel), the indicator guide and the stylesheet; committed 2026-11-23. Domain deferred by the owner on 2026-11-27 ("punting on a domain right now"). Domains were checked on 2026-11-25 (LOG).
 - **Context:**
   - The owner dropped "Undercurrent".
   - Since D-018, the headline output is a forecast of organized violence. Economic shocks, exposure and governance buffers (D-020) are its inputs, so "Country Economic Risk Monitor" no longer describes the tool.
@@ -307,7 +307,7 @@ Newest entries at the bottom. Reference them by ID (e.g. D-003) in code comments
 
 ## D-027 — Project start year 2015, and an extension code set
 - **Date:** 2026-11-23
-- **Status:** Accepted (owner). Amended 2026-11-23: the extension codes are also downloaded for 2013-2014 (346 calls), used only as burn-in for rolling windows. Downloader support is implemented; the extension download started 2026-11-23.
+- **Status:** Accepted (owner). Amended 2026-11-23: the extension codes are also downloaded for 2013-2014 (346 calls), used only as burn-in for rolling windows. Downloader support is implemented; the extension download started 2026-11-23. Extension download complete 2026-11-27: 2,422 of 2,422 country-years (1,553 with data, 869 with none) in 2,423 calls over five days. Built into the parquet the same day; 53 of the 55 codes are present (3002 and 3004 retired).
 - **Decision:**
   - **2015 is the start year for the whole project:** the first year of every output and of model fitting. In `config.R`, `START_YR`, `TS_START_YR` and `M_TS_START_YR` are all 2015.
   - **Burn-in:** rolling windows need two years of earlier data. Silver will read 2013–2014 for that and write nothing before 2015 (build-chain work).
@@ -390,7 +390,7 @@ Newest entries at the bottom. Reference them by ID (e.g. D-003) in code comments
 
 ## D-032 — Manufactured goods kept apart from commodity totals
 - **Date:** 2026-11-23
-- **Status:** Accepted (owner). Implemented 2026-11-23 in the crosswalk, `R/ingest_comtrade.R` and `R/compute_silver_comtrade.R`; not yet committed. The live database picks it up at the next bronze and silver run.
+- **Status:** Accepted (owner). Implemented 2026-11-23 in the crosswalk, `R/ingest_comtrade.R` and `R/compute_silver_comtrade.R`; committed in 725ba33. In the live database since the bronze and silver run of 2026-11-27.
 - **Context:**
   - The extension set (D-027) added chips, magnets, arms and explosives. None has a price, but they counted in the tracked-trade totals behind D2's group shares, D3's export independence and the bronze exposure table.
   - In 2023 data for 23 reporters, including them moved China's D3 export independence from 0.31 to 0.83 and Burkina Faso's food import share from 92% to 69%.
@@ -507,7 +507,7 @@ Newest entries at the bottom. Reference them by ID (e.g. D-003) in code comments
 
 ## D-039 — Scenario-tool prototype archived; the dashboard to be rethought
 - **Date:** 2026-11-25
-- **Status:** Accepted (owner). The dashboard design is open again.
+- **Status:** Accepted (owner). The dashboard design is open again. On 2026-11-27 the owner kept the scenario tool as a pending project: "Keep the scenario-tool as a pending project. I don't know yet if I want to go that route." The design doc keeps the option open at low cost ("Keeping the scenario tool possible").
 - **Context:**
   - On 2026-11-25 the owner and Claude planned a scenario tool (plan doc: https://claude.ai/artifact/CJ8s1pgKbdsKqeWdvhgyV4).
   - Claude built a working prototype on a simulated release. It was a SvelteKit app, with a TypeScript scenario engine tested against an R reference, a map, country and compare pages, and a Methods page.
@@ -527,3 +527,55 @@ Newest entries at the bottom. Reference them by ID (e.g. D-003) in code comments
   - **Still standing:** D-037 and D-038, the light-gray style, and the user list.
   - **Design doc sections to revisit:** "What users get" and "Requirements from the scenario tool" were written for the scenario tool.
   - **Restoring the prototype:** `archive/scenario/README.md` explains how.
+
+## D-040 — This repo is the bronze → silver data pipeline
+- **Date:** 2026-11-30
+- **Status:** Accepted (owner). Carried out 2026-11-30, not yet committed.
+- **Context:** The owner split the project across teams. On 2026-11-30: the Shiny app "is for the design team"; "focus on the data pipeline, not the modeling. The modeling will be left for the modeling team"; "your goal is to create an efficient bronze to silver data pipeline." And: "Ignore what you think the modeling team needs."
+- **Decision:**
+  - The repo covers ingest, bronze and silver only. The owner moved the app to `archive/shiny/`.
+  - The model and gold-layer scripts moved to `archive/2026-11-30_pipeline_cleanup/` with their repo paths (D-031): `R/models/` (with its `archive/` and brms `cache/`), `compute_context_layer.R`, `compute_tiers.R`, `compute_changes.R`, `compute_narratives.R`. Also retired there: `compute_silver_comtrade_3monrollsum.R` (unused; the only copy of the Morgan–Reinhardt 3-month smoothing), `view_table.R` and the old `R/archive/` folder.
+  - `config.R` lost the Bayes, tier and narrative settings; `run_pipeline.R` runs bronze → silver end to end.
+  - The model-shaped silver tables were retired (owner's choice: keep the measures under neutral names): `d2_import_hhi_*` and `d3_export_fragility_*` (reshapes of group-table columns) are dropped; the anomaly z-scores moved from `monthly_disruption_d2/d3` to `silver.comtrade_anomalies_monthly`. `silver.bilateral_category_shares` (no writer) and `bronze.comtrade_d4_bilateral` (renamed `comtrade_bilateral_imports`) are dropped too.
+  - The bronze Comtrade tables keep their annual versions and gain monthly twins, a code-month base table and a partner-concentration table; silver reads bronze only.
+  - A unit-value index covers every subcategory with weights in kilograms (owner: "We need to include a unit-value index for all kilogram subcategories"). Comtrade's estimated quantities count (owner's choice).
+    - **Method changed from the approved plan, on evidence (2026-11-30).** The plan's month-to-month chained index drifted on real data: across 2,066 import baskets its 2024 level sat a median 0.52 log points from an annual-average benchmark, 45% off by more than a factor of 2 (Ukraine cereals: 18.8 in 2020, 307 in 2024). It was replaced by the annual-overlap method (`R/unit_value_index.R`): months are compared with each code's previous-year level and the index is linked once a year through those levels. Against the matching annual chained index the median gap is 0.052 (2019) and 0.064 (2024). Not yet reviewed by the owner.
+    - **Kilograms from net weight.** Before 2017 most monthly reports carry no quantity (50–76% of self-reported rows in 2010–2016) but do carry net weight; the kilogram measure is net weight where reported, else a quantity in kilograms. With it, 96% of basket-months have a price (75% before).
+- **Consequences:**
+  - The gold tables in `data/georisk.duckdb` stay but nothing in this repo writes them.
+  - D-018 to D-022, D-034 to D-036 and D-039 describe the modeling and app projects; they stay as the record, but no work on them happens here.
+  - CLAUDE.md and README describe the pipeline only; the indicator guide drops the model dimensions (D1–D4).
+
+## D-041 — Track each country's own top five imports and exports, monthly and bilateral
+- **Date:** 2026-11-30
+- **Status:** Accepted (owner's design choices). Plan proposed 2026-11-30, awaiting approval; nothing downloaded beyond two test calls.
+- **Test calls (2026-11-30, owner-approved):**
+  - All reporters against Bangladesh, annual 2023, `cmdCode=AG4`: the API accepts the all-HS4 aggregate (comtradr's code list lacks it; the request is built with comtradr and the code swapped in). 34,455 rows, 160 reporters, 1,196 headings, 18 s; URL 1,651 characters. From partners' reports, Bangladesh's top five exports (all garments: 6109, 6203, 6110, 6204, 6104) are 56.5% of its exports; its top five imports (2710, 2711, 5201, 7204, 5205) are 22.9% of its imports.
+  - Germany, monthly 2024, every partner, 10 large headings (8703, 3004, 8708, 3002, 8411, 2711, 2709, 8542, 8471, 8517): 23,473 rows, 221 partners, 16 s, well under the 100,000-row cap.
+  - Netherlands (owner asked for it; API calls authorized freely), three calls:
+    - Own annual reports 2022–2024, all HS4, one call: 7,358 rows. Top ten exports (2710, 8486, 8517, 9018, 3004, 8471, 2709, 9021, 2707, 3002) are 29.7% of exports; top ten imports (2709, 2710, 8517, 2711, 8471, 8703, 9018, 3004, 9021, 3002) are 32.6% of imports. The two lists share 8 headings, so 12 codes in all.
+    - All reporters against the Netherlands, 2023, all HS4: **hit the 100,000-row cap** (139 reporters returned). Partner-side profile calls for big trading partners must be split (by flow, then by reporter group) and checked for the cap. On the truncated data, 7 of the top ten exports and 8 of the top ten imports agree with the Netherlands' own lists.
+    - Monthly 2024, every partner, its 12 profile codes plus the all-goods total: 31,549 rows, 238 partners, 22 s. One call per country-year holds even for the largest re-export hub.
+- **Context:**
+  - The 224 tracked codes are chosen by commodity, not by country, so they miss many countries' largest trade (Bangladesh's garments, for example). The bronze top-5 tables rank only within those codes.
+  - Many countries don't report monthly data to Comtrade: 52 to 81 a year in 2019–2025 (core manifest), and 51 have no monthly self-reports at all in 2022–2025, including IRN, IRQ, VEN, LBY, DZA, ARE, RUS, ETH, BGD, LKA and NPL. Some of the recent gap is reporting lag.
+- **Decision (owner, 2026-11-30):**
+  - Identify each country's **top ten imports and top ten exports** over all goods at **four-digit HS** (HS4). (Top five at first; changed to ten by the owner on 2026-11-30 after Bangladesh's top five imports came to only 22.9% of its imports.)
+  - The profile is **fixed and reviewed yearly**, set from a multi-year average so one odd year doesn't decide it.
+  - **Keep the bilateral detail: every partner** ("I think that it is important to keep the bilateral nature of these data").
+  - Countries that don't report get their figures from their partners' reports (mirror data), as the parquet build already does for the 224 codes; annual self-reports, IMF Direction of Trade Statistics and JODI-Oil serve as checks where they apply.
+- **Consequences:**
+  - A new download set and build path, sized in the plan.
+  - Mirror data carry known biases: CIF/FOB valuation (D-016), shipping lags, partners' reporting lags (provisional recent months, D-013), re-export hubs, trade between non-reporters, and relabeled sanctioned trade (oil).
+
+## D-042 — HHIs only for top-ten products, food and fertilizer
+- **Date:** 2026-11-30
+- **Status:** Accepted (owner). Removal carried out 2026-11-30, not yet committed; the top-ten HHIs come with the profile data (D-041).
+- **Context:** The pipeline computed HHIs for every category and subcategory, cereals, energy, the Pink Sheet goods, manufactured groups, and commodity concentration in every group. The owner: "I think that we should only calculate hhi values based on a countries top 10 exports and imports, food, and fertilizer."
+- **Decision (owner's choices, 2026-11-30):**
+  - **Top-ten products (D-041):** partner HHI per product (suppliers of each top-ten import, buyers of each top-ten export), plus one HHI of how concentrated the country's trade is across its top ten.
+  - **Food and fertilizer:** supplier HHI on imports only.
+  - **All other HHIs removed now:** `bronze.comtrade_cereal_hhi` and `_monthly`, `bronze.comtrade_export_hhi` and `_monthly` (dropped); the partner-concentration table keeps food and fertilizer imports only; `commodity_hhi` leaves every silver group table; partner HHIs leave the export group tables; `partner_hhi` leaves the manufactured-goods tables.
+- **Consequences:**
+  - Silver import group tables keep `supplier_hhi`, `supplier_hhi_delta3`, `n_suppliers` and `top_supplier_share`, filled for food and fertilizer only.
+  - Shares that are not HHIs stay (`top_commodity_share`, `top3_commodity_share`, top partner shares).

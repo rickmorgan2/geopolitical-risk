@@ -4,36 +4,38 @@
 #
 # -- Indicator groups ----------------------------------------------------------
 #
-#   GROUP 1 — Macro-financial stability (Section 1 & 7 of risk outline)
-#     Reserves, imports, debt, debt service — feeds FX reserve cover ratio
-#     and debt sustainability ratios. FI.RES.TOTL.MO is the Section 1 metric
-#     computed directly by the WB, saving a silver-layer calculation.
+#   GROUP 1 — Macro-financial stability
+#     Reserves, imports, debt, debt service: inputs to the reserve cover and
+#     debt sustainability ratios in silver.macro_derived. FI.RES.TOTL.MO is
+#     reserve cover computed by the World Bank.
 #
-#   GROUP 2 — Trade & capital flows (Sections 2 & 8)
-#     Exports, FDI flows, trade openness, LSCI
+#   GROUP 2 — Trade & capital flows
+#     Exports, FDI flows, LSCI
 #
-#   GROUP 3 — Tariff time series (Section 4)
-#     MFN applied + bound rates as annual time series back to ~2000.
-#     Complements the WTO Tariff Profiles snapshot (wto_tariff_sectors) by
-#     showing trend in bound-applied gap — is escalation headroom growing?
+#   GROUP 3 — Tariff time series
+#     MFN applied and bound rates, annual. Complements the WTO Tariff Profiles
+#     snapshot (wto_tariff_sectors) with the trend in the bound-applied gap.
 #
-#   GROUP 4 — Growth & real economy (dashboard context layer)
-#     GDP growth, GDP per capita, capital formation
+#   GROUP 4 — Growth & real economy
+#     GDP, GDP growth, GDP per capita, capital formation
 #
-#   GROUP 5 — External & monetary (dashboard context layer)
-#     Current account (historical; WEO adds forecasts), trade openness,
+#   GROUP 5 — External, monetary & fiscal
+#     Current account (historical; WEO adds projections), trade openness,
 #     inflation, domestic credit, government consumption
+#
+#   GROUP 6-7 — Exchange rates and portfolio flows
+#
+#   Read from MACRO_START_YR to the last completed year.
 #
 # -- Batching note -------------------------------------------------------------
 #   WDI API becomes unreliable above ~15 indicators per call.
 #   Indicators are split into batches of 10; results are stacked long.
 #
 # -- Country metadata ----------------------------------------------------------
-#   wb_countries() is written to bronze.wb_countries_raw.
-#   This table serves as the country spine for joins across all bronze tables
-#   in the silver transform layer (iso3c is the reference key).
+#   wb_countries() is written to bronze.wb_countries_raw: World Bank region,
+#   income level and lending type for every economy (not filtered to the frame).
 #
-# Expects: `con` (DBI connection to georisk.duckdb) from run_pipeline.R
+# Expects: `con` and config.R values (MACRO_START_YR).
 
 library(wbstats)
 library(dplyr)
@@ -41,11 +43,13 @@ library(purrr)
 library(DBI)
 
 if (!exists("con")) stop("No DB connection. Run via run_pipeline.R")
+if (!exists("MACRO_START_YR")) MACRO_START_YR <- 2010L
 
 # -- Config --------------------------------------------------------------------
+# Own names, so sourcing this script never changes the pipeline's START_YR.
 
-START_YR <- 2010
-END_YR   <- as.integer(format(Sys.Date(), "%Y")) - 1  # last completed year
+WDI_START_YR <- MACRO_START_YR
+WDI_END_YR   <- as.integer(format(Sys.Date(), "%Y")) - 1L  # last completed year
 
 BATCH_SIZE <- 10  # max indicators per WDI API call
 
@@ -97,14 +101,6 @@ WDI_INDICATORS <- c(
 
 # -- Helpers -------------------------------------------------------------------
 
-write_bronze <- function(df, table_name, con) {
-  df <- mutate(df, pull_ts = Sys.time())
-  dbExecute(con, "CREATE SCHEMA IF NOT EXISTS bronze")
-  dbWriteTable(con, DBI::Id(schema = "bronze", table = table_name),
-               df, overwrite = TRUE)
-  message(sprintf("  [bronze.%s] %d rows written", table_name, nrow(df)))
-}
-
 # Fetch one batch; retries up to 3x with backoff, returns NULL on total failure
 fetch_wdi_batch <- function(indicator_codes, start, end, max_tries = 3) {
   for (attempt in seq_len(max_tries)) {
@@ -151,7 +147,7 @@ options(timeout = 120)  # WB API can be slow; default 60s is too short
 
 wdi_raw <- map(indicator_batches, \(batch) {
   message(sprintf("  batch: %s", paste(batch, collapse = ", ")))
-  fetch_wdi_batch(batch, START_YR, END_YR)
+  fetch_wdi_batch(batch, WDI_START_YR, WDI_END_YR)
 }) |>
   compact() |>    # drop any NULL batches (failed after retries)
   list_rbind()

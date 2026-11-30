@@ -1,7 +1,7 @@
 # ingest_views.R
 # ------------------------------------------------------------------------------
-# ViEWS country-month forecasts, every archived run (D-019): an input to the
-# conflict forecasts and the benchmark they must beat.
+# ViEWS country-month forecasts of state-based violence, every archived run
+# (D-019).
 #
 # Source: https://api.viewsforecasting.org/  (public, no key)
 #   /                      list of runs
@@ -21,7 +21,7 @@
 #   (1 = first month after the run's data) and `preferred` = the run kept when
 #   several runs share a forecast window (re-runs such as *_2022_00, *_t02).
 # Raw responses are cached in VIEWS_RAW_DIR; published runs never change.
-# Expects: `con` from run_pipeline.R.
+# Expects: `con` and config.R (VIEWS_RAW_DIR, shared writers).
 # ------------------------------------------------------------------------------
 
 library(DBI)
@@ -111,13 +111,6 @@ map_views_countries <- function(df, frame) {
   df |> left_join(frame, by = "gwcode") |>
     mutate(country_code = coalesce(iso_frame, isoab)) |>
     select(-iso_frame)
-}
-
-write_bronze <- function(df, table_name, con) {
-  df <- mutate(df, pull_ts = Sys.time())
-  dbExecute(con, "CREATE SCHEMA IF NOT EXISTS bronze")
-  dbWriteTable(con, DBI::Id(schema = "bronze", table = table_name), df, overwrite = TRUE)
-  message(sprintf("  [bronze.%s] %d rows written", table_name, nrow(df)))
 }
 
 # -- Run -----------------------------------------------------------------------

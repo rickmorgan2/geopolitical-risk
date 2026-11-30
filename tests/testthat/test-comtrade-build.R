@@ -171,6 +171,50 @@ test_that("a country-year that turns into 'no data' loses its self-reported part
   expect_true(nrow(bbb) > 0 && all(bbb$mirrored))   # only mirrors from AAA remain
 })
 
+# Type of `mon` in every parquet file under `dir`
+mon_types <- function(dir) {
+  files <- list.files(dir, pattern = "[.]parquet$", recursive = TRUE, full.names = TRUE)
+  vapply(files, \(f)
+    arrow::ParquetFileReader$create(f)$GetSchema()$GetFieldByName("mon")$type$ToString(), "")
+}
+
+# Rewrite one partition in place, as another writer would leave it
+rewrite_partition <- function(dir, iso3c, yr, f) {
+  p <- file.path(dir, paste0("iso3c=", iso3c), paste0("yr=", yr))
+  d <- f(dplyr::collect(arrow::open_dataset(p)))
+  unlink(p, recursive = TRUE); dir.create(p)
+  arrow::write_parquet(d, file.path(p, "part-0.parquet"))
+}
+
+test_that("an incremental build beside enriched partitions leaves a dataset arrow can open", {
+  dirs <- new_dirs()
+  write_trade_csv(dirs$csv, "AAA", 2024, rows_of(1:2, "Export", "BBB", 100))
+  run_build(dirs)
+  # Stand-in for the price step: the 2024 partition rewritten with mon as
+  # int32 (enrich_trade() casts it) and a price column
+  rewrite_partition(dirs$parquet, "AAA", 2024, \(d) dplyr::mutate(d, mon = as.integer(mon), price_wb = 1))
+
+  # A later build touches 2025 only, so the enriched 2024 partition stays
+  write_trade_csv(dirs$csv, "AAA", 2025, rows_of(1:2, "Export", "BBB", 100))
+  run_build(dirs)
+  expect_true(all(mon_types(dirs$parquet) == "int32"))
+  ds <- arrow::open_dataset(dirs$parquet, unify_schemas = TRUE)   # the price step's read
+  expect_equal(nrow(dplyr::collect(ds)), 8)   # AAA exports and BBB's mirrored imports, 2 years
+})
+
+test_that("mirrors an older build stored with double months are rewritten as integers", {
+  dirs <- new_dirs()
+  write_trade_csv(dirs$csv, "AAA", 2025, rows_of(1:2, "Export", "BBB", 100))
+  run_build(dirs)
+  # Builds before 2026-11-28 stored mon as double; BBB/2025 holds only mirrors
+  rewrite_partition(dirs$parquet, "BBB", 2025, \(d) dplyr::mutate(d, mon = as.double(mon)))
+
+  run_build(dirs, force = TRUE)   # step 4 reads the double mirrors beside int32 rows
+  expect_true(all(mon_types(dirs$parquet) == "int32"))
+  ds <- arrow::open_dataset(dirs$parquet, unify_schemas = TRUE)
+  expect_equal(nrow(dplyr::collect(ds)), 4)   # AAA exports and BBB's mirrored imports
+})
+
 test_that("staged partitions replace existing ones and leave nothing behind", {
   root <- withr::local_tempdir()
   target  <- file.path(root, "parquet"); staging <- file.path(root, "staging")

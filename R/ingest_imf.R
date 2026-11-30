@@ -1,37 +1,26 @@
 # ingest_imf.R
 #
-# Bronze-layer ingestion from IMF WEO DataMapper API (httr2 + JSON).
+# Bronze-layer ingestion from the IMF World Economic Outlook DataMapper API.
 #
-# -- What happened to the SDMX monthly CPI series -----------------------------
-#   The IMF SDMX 3.0 CPI dataflow (api.imf.org/external/sdmx/3.0/...) returns
-#   an empty dataset skeleton for all key combinations tested, the codelist
-#   endpoint returns an empty body, and the all-wildcards key returns 404.
-#   The endpoint appears to require authentication for data access.
+# -- WEO DataMapper ------------------------------------------------------------
+#   Annual series with five-year projections (not available in WDI):
+#     - Current account % GDP              (BCA_NGDPD)
+#     - General government gross debt % GDP (GGXWDG_NGDP)
+#     - Fiscal balance % GDP               (GGXCNL_NGDP)
+#     - CPI inflation % change             (PCPIPCH)
+#     - Real GDP growth %                  (NGDP_RPCH)
+#   Read from MACRO_START_YR. Projection years are kept and flagged:
+#   is_projection is TRUE from the year of the pull on. The last years before
+#   that can still be IMF estimates; the DataMapper does not mark them.
 #
-#   Monthly CPI coverage:
-#     Annual CPI (FP.CPI.TOTL.ZG) is already in bronze.wb_wdi_raw via WDI.
-#     If monthly granularity is needed in a later phase, candidates are:
-#       - IMF IFS via paid API key (api.imf.org with X-Api-Key header)
-#       - FRED API (fred.stlouisfed.org) — free, well-documented, US + major economies
-#       - World Bank monthly DDP endpoint (harder to parse, limited coverage)
-#     For the current dashboard use case, annual CPI is sufficient.
+#   Monthly CPI: the IMF SDMX CPI endpoint returned no data when tried, so there
+#   is no monthly CPI table. Annual CPI is also in bronze.wb_wdi_raw (WDI).
 #
-#   bronze.imf_ifs_monthly is written as an empty placeholder so QC scripts and
-#   silver transforms don't error on a missing table.
+# -- Output --------------------------------------------------------------------
+#   bronze.imf_weo_annual   iso3c, imf_country_code, indicator_code,
+#                           indicator_label, year, value, is_projection
 #
-# -- WEO DataMapper API --------------------------------------------------------
-#   Annual series with 5-year forward projections — not available in WDI.
-#     - Current account % GDP  (BCA_NGDPD)
-#     - General govt gross debt % GDP  (GGXWDG_NGDP)
-#     - Fiscal balance % GDP  (GGXCNL_NGDP)
-#     - CPI inflation % change  (PCPIPCH)  -- feeds D1 expansion and D5
-#     - Real GDP growth %  (NGDP_RPCH)     -- feeds D1 expansion
-#
-# -- Output tables -------------------------------------------------------------
-#   bronze.imf_ifs_monthly   — empty placeholder (see note above)
-#   bronze.imf_weo_annual    — annual WEO series + 5yr forecasts
-#
-# Expects: `con` (DBI connection to georisk.duckdb) from run_pipeline.R
+# Expects: `con` and config.R values (MACRO_START_YR).
 
 library(httr2)
 library(dplyr)
@@ -39,10 +28,8 @@ library(purrr)
 library(DBI)
 
 if (!exists("con")) stop("No DB connection. Run via run_pipeline.R")
+if (!exists("MACRO_START_YR")) MACRO_START_YR <- 2010L
 
-# -- Config --------------------------------------------------------------------
-
-START_YR <- 2010
 WEO_BASE <- "https://www.imf.org/external/datamapper/api/v1"
 
 WEO_INDICATORS <- c(
@@ -53,35 +40,9 @@ WEO_INDICATORS <- c(
   NGDP_RPCH    = "gdp_growth_pct"
 )
 
-# -- Helpers -------------------------------------------------------------------
+# -- Fetch ---------------------------------------------------------------------
 
-write_bronze <- function(df, table_name, con) {
-  df <- mutate(df, pull_ts = Sys.time())
-  dbExecute(con, "CREATE SCHEMA IF NOT EXISTS bronze")
-  dbWriteTable(con, DBI::Id(schema = "bronze", table = table_name),
-               df, overwrite = TRUE)
-  message(sprintf("  [bronze.%s] %d rows written", table_name, nrow(df)))
-}
-
-# -- A. Monthly CPI placeholder ------------------------------------------------
-# Written so downstream QC and silver scripts don't error on a missing table.
-
-message("--- IMF IFS monthly: writing empty placeholder (SDMX endpoint unavailable) ---")
-
-ifs_monthly <- tibble(
-  imf_country_code = character(),
-  indicator_code   = character(),
-  indicator_label  = character(),
-  time_period_raw  = character(),
-  year             = integer(),
-  month            = integer(),
-  value            = numeric()
-)
-write_bronze(ifs_monthly, "imf_ifs_monthly", con)
-
-# -- B. IMF WEO DataMapper — annual series with forecasts ---------------------
-
-message("--- IMF WEO DataMapper: annual series (httr2) ---")
+message("--- IMF WEO DataMapper: annual series ---")
 
 fetch_weo <- function(indicator_code) {
   message(sprintf("  pulling WEO: %s (%s)", indicator_code, WEO_INDICATORS[indicator_code]))
@@ -106,59 +67,44 @@ fetch_weo <- function(indicator_code) {
     )
   }) |>
     list_rbind() |>
-    filter(!is.na(value), year >= START_YR)   # retain forecast years intentionally
+    filter(!is.na(value), year >= MACRO_START_YR)
 }
 
 weo_annual <- names(WEO_INDICATORS) |>
   map(fetch_weo) |>
   list_rbind()
 
-
 # -- Reconcile WEO codes to iso3c ----------------------------------------------
-# WEO DataMapper uses ISO3-alpha codes for most countries with a few exceptions.
-# WEO_EXCEPTIONS: WEO code -> iso3c override (NA = not a sovereign state in frame)
+# WEO uses ISO3 alpha codes for most countries. Exceptions map here
+# (NA = not a sovereign state in the frame). Aggregates (EMU, G20 ...) drop out.
 WEO_EXCEPTIONS <- c(
-  "UVK" = "XKX",          # Kosovo - WEO uses UVK; ISO uses XKX (if in frame)
-  "WBG" = NA_character_,  # West Bank & Gaza - not sovereign in frame
-  "CUW" = "CUW",          # Curacao - already ISO3; keep for explicitness
-  # Aggregates returned by WEO (EMU, G20, etc.) will be NA after lookup - correct
-  "SSD" = "SSD"           # South Sudan - should match directly; belt-and-suspenders
+  "UVK" = "XKX",          # Kosovo: WEO uses UVK
+  "WBG" = NA_character_   # West Bank and Gaza: not in the frame
 )
 
-# COUNTRY_FRAME from run_pipeline.R; fallback to DB for standalone runs
 if (!exists("COUNTRY_FRAME")) {
   COUNTRY_FRAME <- dbReadTable(con, DBI::Id(schema = "bronze", table = "country_frame"))
 }
-
-iso3c_lookup <- setNames(COUNTRY_FRAME$iso3c, COUNTRY_FRAME$iso3c)  # iso3c -> iso3c
+iso3c_lookup <- setNames(COUNTRY_FRAME$iso3c, COUNTRY_FRAME$iso3c)
 
 weo_reconciled <- weo_annual |>
-  mutate(
-    iso3c = coalesce(
-      iso3c_lookup[imf_country_code],       # direct match (most WEO codes = ISO3)
-      WEO_EXCEPTIONS[imf_country_code]      # exception overrides
-    )
-  )
+  mutate(iso3c = coalesce(iso3c_lookup[imf_country_code], WEO_EXCEPTIONS[imf_country_code]))
 
-unresolved_weo <- weo_reconciled |>
-  filter(is.na(iso3c)) |>
-  distinct(imf_country_code) |>
-  pull()
-
+unresolved_weo <- weo_reconciled |> filter(is.na(iso3c)) |> distinct(imf_country_code) |> pull()
 if (length(unresolved_weo) > 0)
   message(sprintf("  [IMF WEO] %d code(s) unresolved (aggregates/territories, dropped): %s",
                   length(unresolved_weo), paste(sort(unresolved_weo), collapse = ", ")))
 
+pull_year <- as.integer(format(Sys.Date(), "%Y"))
 weo_annual <- weo_reconciled |>
-  filter(!is.na(iso3c)) |>          # keep only the 175-country spine
+  filter(!is.na(iso3c)) |>
+  mutate(is_projection = year >= pull_year) |>
   relocate(iso3c, .before = imf_country_code)
 
 write_bronze(weo_annual, "imf_weo_annual", con)
-
-# -- Summary -------------------------------------------------------------------
+drop_tables(con, "bronze", "imf_ifs_monthly")   # empty placeholder, no longer written
 
 message("--- IMF ingest complete ---")
-message(sprintf("  WEO annual:   %d rows (%d indicators, %d countries, incl. forecasts)",
-                nrow(weo_annual),
-                n_distinct(weo_annual$indicator_code),
-                n_distinct(weo_annual$imf_country_code)))
+message(sprintf("  WEO annual: %d rows (%d indicators, %d countries, %d-%d; projections from %d)",
+                nrow(weo_annual), n_distinct(weo_annual$indicator_code),
+                n_distinct(weo_annual$iso3c), min(weo_annual$year), max(weo_annual$year), pull_year))

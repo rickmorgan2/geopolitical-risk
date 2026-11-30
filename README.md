@@ -1,34 +1,23 @@
 # Geopolitical Risk Data Pipeline
 
-The geopolitical risk data pipeline produces all of the indicators and indices needed for use in a Shiny dashboard.
+The data pipeline for **Pressure Points — Economic Shocks and Conflict Forecasts**. It ingests data from public sources into DuckDB and transforms it through the bronze and silver layers of a medallion architecture: raw tables in bronze, derived indicators in silver. It builds on a long chain of fits and starts around the idea that price volatility in a country's import and export baskets, triggered by geopolitical events and disruptions in international markets, increases political instability and the risk of civil unrest and conflict.
 
-I used the R `{brms}` package to draft a set of Bayesian factor analysis models to calculate risk estimates and uncertainty bounds around three dimensions of economic risk macro, import reliance, and export fragility. I then calculated a network contagion risk score for each country, derived form the risk profiles of the country's trading partners. I used DuckDB for SQL-layer computation and standard R packages for data management and wrangling. All pipeline artifacts are stored in a hive-partitioned DuckDB database. 
+I have a lot of experience working with the data sources pulled into this project. Indeed, many of the ingest scripts have origins in other projects that I've done over the years. The raw Comtrade input is tens of millions of rows; DuckDB does the heavy lifting in SQL, and standard R packages handle the data management and wrangling.
 
-THE MODELING portion needs a lot of work... 
-
-The pipeline ingests data from multiple public sources, transforms it through a Medallion architecture (Bronze -> Silver -> Gold), and produces scored, tiered, and narrated country risk profiles. It builds on a long chain of fits and starts around the idea that price volatility in a country's import and export baskets, triggered by geopolitical events and disruptions in international markets increases political instability and the risk of civil unrest and conflict. 
-
-I have a lot of experience working with the data sources pulled into this project. Indeed, many of the ingest scripts have origins in other projects that I've done over the years. I unified them for this framework using Anthropic AI's Claude web application. I didn't use Claude Code. Instead, I used Claude (Sonnet 4.6) for code review and refactoring inefficient code. This was very helpful – especially with the SQL code. Claude saved me here. The raw input is 24,000,000 rows. I tried to use `{arrow}` and `{DT}`, but they kept failing. SQL was the necessary move, but I didn't have the skill level needed. Claude plussed me up. 
-
+The app and the models built on these data are separate projects (DECISIONS.md D-040).
 
 ---
 
 ## What it produces
 
-Each pipeline run writes a fully updated `georisk.duckdb` containing:
+Each run writes an updated `data/georisk.duckdb`:
 
 | Layer | What is in it |
 |---|---|
-| **Bronze** | Raw ingested tables from IMF WEO, IMF PCPS, World Bank WDI, WTO, UN Comtrade, USGS, World Bank Pink Sheet, US Census IDB, GDP/population local files |
-| **Silver** | Derived indicators: rolling HHIs, volatility metrics, network weights, monthly disruption signals, commodity price enrichment |
-| **Gold** | Bayesian posterior scores (D1-D4), risk tiers, change signals, narratives |
+| **Bronze** | Raw and aggregated source tables: UN Comtrade (annual and monthly, by code, subcategory, partner), commodity prices and the MUV deflator, World Bank WDI, IMF WEO, WTO tariff profiles, USGS minerals, GDP, Census population, UCDP events, ViEWS forecasts |
+| **Silver** | Derived indicators: monthly and annual trade group metrics (concentration, volatility, drawdowns, shocks), unit-value price indexes, value and price anomalies, critical mineral supply concentration, macro ratios, UCDP country-month fatalities |
 
-The four risk dimensions scored are:
-
-- **D1 Macro-Fiscal Stability** - reserve adequacy, debt burden, currency stress
-- **D2 Strategic Import Reliance** - food and commodity import concentration and vulnerability
-- **D3 Export Fragility** - commodity export dependence and price exposure
-- **D4 Network Contagion Risk** - trade-weighted partner risk propagation
+Every table and column is described in the indicator guide (`docs/indicator_guide.md`, kept locally).
 
 ---
 
@@ -36,53 +25,42 @@ The four risk dimensions scored are:
 
 ```
 geopolitical-risk/
-|-- indicator_guide.md                # full indicator reference
-|-- config.R                          # all configuration -- edit here first
-|-- run_pipeline.R                    # top-level orchestrator
-|-- country_code_frame.csv            # 175 sovereign states with iso3c keys
-|-- comtrade_pinksheet_crosswalk.csv  # maps HS codes to Pink Sheet/IMF PCPS price series
-|-- comtrade_qty_codes.csv            # Comtrade quantity unit code reference
+|-- config.R                    # all paths and parameters -- edit here first
+|-- run_pipeline.R              # bronze -> silver, end to end
+|-- run_comtrade_update.R       # Comtrade download, parquet build, prices, Comtrade tables
+|-- country_code_frame.csv      # the 174 countries covered, with iso3c keys
 |
 |-- R/
-|   |-- ingest_comtrade_download.R  # step 0a: download CSVs from Comtrade API
-|   |-- ingest_comtrade_build.R     # step 0b: CSVs to parquet, CIF/FOB correction, mirror gaps
-|   |-- ingest_price_series.R       # step 0c: Pink Sheet + IMF PCPS prices; enriches parquet in-place
-|   |-- ingest_comtrade.R           # bronze: read enriched parquet into DuckDB
-|   |-- ingest_imf.R                # bronze: IMF WEO via API
-|   |-- ingest_worldbank.R          # bronze: World Bank WDI via wbstats
-|   |-- ingest_wto.R                # bronze: WTO tariff data
-|   |-- ingest_usgs.R               # bronze: USGS Mineral Commodity Summaries
-|   |-- ingest_gdp.R                # bronze: GDP from local CSV files (context/normalization)
-|   |-- ingest_population.R         # bronze: population from US Census Bureau IDB API
-|   |
-|   |-- compute_silver_comtrade.R   # silver: trade concentration + monthly disruption indicators
-|   |-- transform_silver.R          # silver: macro and trade derived ratios
+|   |-- pipeline_helpers.R          # shared table writers
+|   |-- ingest_comtrade_download.R  # Comtrade API -> CSVs
+|   |-- ingest_comtrade_build.R     # CSVs -> parquet: remainders, CIF/FOB, mirrored gaps
+|   |-- ingest_price_series.R       # prices and MUV deflator; enriches the parquet
+|   |-- deflator.R, pink_sheet.R, price_helpers.R   # helpers for the price step
+|   |-- ingest_comtrade.R           # parquet -> bronze Comtrade tables
+|   |-- unit_value_index.R          # chained unit-value index ($/kg)
+|   |-- ingest_worldbank.R          # World Bank WDI via wbstats
+|   |-- ingest_imf.R                # IMF WEO DataMapper
+|   |-- ingest_wto.R                # WTO tariff profiles
+|   |-- ingest_gdp.R                # GDP from local CSV files
+|   |-- ingest_population.R         # US Census Bureau IDB
+|   |-- ingest_usgs.R               # USGS Mineral Commodity Summaries
+|   |-- ingest_ucdp.R               # UCDP GED and Candidate events
+|   |-- ingest_views.R              # ViEWS country-month forecasts
+|   |-- compute_silver_comtrade.R   # silver: trade groups, unit-value indexes, anomalies
 |   |-- compute_silver_usgs.R       # silver: mineral supply concentration
-|   |-- compute_context_layer.R     # context: sparse indicators as annotations
-|   |-- compute_tiers.R             # gold: 5-tier risk classification
-|   |-- compute_changes.R           # gold: lookback change signals (chg_*/sig_*)
-|   |-- compute_narratives.R        # gold: LLM-generated country narratives
-|   |
-|   |-- models/
-|       |-- compute_bayes_d1_macro.R
-|       |-- compute_bayes_d2_annual.R
-|       |-- compute_bayes_d2_monthly.R
-|       |-- compute_bayes_d3_annual.R
-|       |-- compute_bayes_d3_monthly.R
-|       |-- compute_d4_network.R
-|       |-- cache/                  # brms model cache -- gitignored
+|   |-- transform_silver.R          # silver: macro ratios
 |
-|-- data/                           # gitignored -- must be created locally
+|-- tests/testthat/             # offline tests
+|
+|-- data/                       # gitignored -- must be created locally
     |-- georisk.duckdb
-    |-- comtrade_csv/               # intermediate CSVs from download step
-    |-- comtrade_parquet/           # hive-partitioned: iso3c={}/yr={}/ (price-enriched)
-    |-- comtrade_summaries/         # CIF/FOB ratio cache
-    |-- all-commodity-codes.csv
-    |-- raw_usgs/                   # USGS MCS CSVs cached from ScienceBase (auto-created)
-    |-- raw_wto/                    # WTO tariff ZIPs cached from WTO website (auto-created)
-    |-- raw_pink_sheet_price/       # manually downloaded World Bank Pink Sheet Excel file
-    |-- gdp_raw/                    # manually obtained GDP CSV files keyed on gwcode
-    
+    |-- comtrade_csv/, comtrade_csv_ext/   # downloaded CSVs (core and extension codes)
+    |-- comtrade_parquet/                  # hive-partitioned: iso3c={}/yr={}/ (price-enriched)
+    |-- comtrade_summaries/                # CIF/FOB ratio cache
+    |-- all-commodity-codes.csv, comtrade_price_crosswalk.csv, comtrade_qty_codes.csv
+    |-- raw_pink_sheet_price/              # World Bank Pink Sheet Excel files
+    |-- raw_fred/, raw_usgs/, raw_wto/, raw_ucdp/, raw_views/   # caches (auto-created)
+    |-- gdp_raw/                           # GDP CSV files keyed on gwcode
 ```
 
 ---
@@ -91,202 +69,92 @@ geopolitical-risk/
 
 ### R packages
 
-Install all dependencies at once:
-
 ```r
 install.packages(c(
-  # infrastructure
   "DBI", "duckdb", "dplyr", "tidyr", "readr", "purrr", "stringr", "glue",
-  "lubridate",
-  # data ingestion
-  "httr2", "jsonlite", "wbstats", "countrycode", "comtradr", "rsdmx",
-  # parquet I/O
-  "arrow",
-  # time series and rolling
-  "zoo",
-  # Bayesian models
-  "brms", "cmdstanr",
-  # network
-  "igraph",
-  # documentation
-  "rmarkdown", "knitr", "kableExtra"
+  "httr", "httr2", "jsonlite", "readxl", "wbstats", "countrycode", "comtradr",
+  "sbtools", "arrow", "zoo", "testthat", "withr"
 ))
-```
-
-Install CmdStan (required by brms):
-
-```r
-cmdstanr::install_cmdstan()
 ```
 
 ### API access
 
 | Service | Required for | How to obtain |
 |---|---|---|
-| **UN Comtrade** | `ingest_comtrade_download.R` (step 0a only) | [comtradeplus.un.org](https://comtradeplus.un.org) -- free tier (500 calls/day) |
+| **UN Comtrade** | `ingest_comtrade_download.R` | [comtradeplus.un.org](https://comtradeplus.un.org) -- free tier (500 calls/day) |
 | **US Census Bureau IDB** | `ingest_population.R` | [api.census.gov](https://api.census.gov/data/key_signup.html) -- free |
-| **Anthropic** | `compute_narratives.R` | [console.anthropic.com](https://console.anthropic.com) |
-| **OpenAI** | `compute_narratives.R` (if any dimension routed to OpenAI in `config.R`) | [platform.openai.com](https://platform.openai.com) |
 
-IMF, World Bank, WTO, and USGS are all public APIs requiring no key.
+IMF, World Bank, WTO, USGS, FRED (cached series), UCDP and ViEWS need no key.
 
----
-
-## Configuration
-
-All pipeline settings live in `config.R`. The most commonly changed options:
-
-```r
-# Bayesian algorithm: "pathfinder" (fast) or "sampling" (full MCMC)
-BAYES_ALGO    <- "sampling"
-
-# Parallel chains -- defaults to all cores minus one
-BAYES_CORES   <- parallel::detectCores() - 1L
-
-# Stan backend: "cmdstanr" (recommended) or "rstan"
-BAYES_BACKEND <- "cmdstanr"
-
-# Year for tier output (NULL = all years in the posterior tables)
-TIER_YEAR     <- NULL
-
-# Narrative year is derived automatically at runtime from the most recent
-# scored year in gold.risk_tiers -- no manual update needed.
-```
-
-Use `"pathfinder"` for routine updates and development. Switch to `"sampling"` for quarterly publication-quality runs. The brms model cache (`R/models/cache/`) means full MCMC only re-runs when data or model specification changes.
-
-### API keys
-
-Create a `.env` file in the repo root (ensure `.env` is in `.gitignore`):
+Create a `.env` file in the repo root (it is gitignored):
 
 ```
-ANTHROPIC_API_KEY=sk-ant-...
-OPENAI_API_KEY=sk-...
 COMTRADE_API_KEY=...
 CENSUS_API_KEY=...
 ```
 
-`run_pipeline.R` calls `readRenviron(".env")` automatically if the file exists.
+`run_pipeline.R` and `run_comtrade_update.R` load it with `readRenviron(".env")`.
 
 ---
 
 ## Running the pipeline
 
-### First-time setup
+### Comtrade data
 
-1. Clone the repo and set it as your working directory.
-
-2. Create the `data/` directory:
-
-```bash
-mkdir -p data
+```r
+source("run_comtrade_update.R")   # source once a day until the downloads are complete
 ```
 
-3. Obtain the Comtrade parquet data. Two options:
+It downloads one CSV per country-year to `data/comtrade_csv/` (and the extension codes to `data/comtrade_csv_ext/`), recording each outcome in a manifest, then builds the parquet, joins prices and writes the Comtrade bronze and silver tables. Downloads resume where they stopped and share one daily budget. `PREVIEW_ONLY <- TRUE` shows the plan without calling the API. For a full rebuild from the CSVs, set `FORCE_UPDATE <- TRUE` first.
 
-   **Option A -- Download fresh** (requires free Comtrade API key):
-   ```r
-   source("run_comtrade_update.R")          # the whole update, step by step; source once a day
-   ```
-   or step by step by hand:
-   ```r
-   source("R/ingest_comtrade_download.R")   # step 0a: defines run_comtrade_download()
-   run_comtrade_download(2026)              #          download one year (repeat per year)
-   run_comtrade_world_download(2010:2023)   #          World totals for files that lack them
-   source("R/ingest_comtrade_build.R")      # step 0b: build parquet
-   source("R/ingest_price_series.R")        # step 0c: enrich parquet with prices
-   ```
-   Step 0a writes one CSV per country-year to `data/comtrade_csv/` and records every country-year's outcome (`ok`, `no_data`, `error`) in `data/comtrade_download_manifest.csv`.
-   Step 0b converts those CSVs to hive-partitioned parquet in `data/comtrade_parquet/`, applies CIF/FOB adjustment, and mirrors missing bilateral flows. It reprocesses any CSV newer than its parquet partition and rebuilds the mirrored rows of the years it touched.
-   Step 0c joins Pink Sheet and IMF PCPS commodity prices into the parquet in-place.
-
-   Free API tier: 500 calls/day. 173 countries x 2 commodity chunks = 346 calls per year of data. Full history (2010-present) takes approximately 11 days.
-   Rerunning `run_comtrade_download()` resumes where the last run stopped (it stops at 495 calls a day or on a quota error). Closed years are not re-requested; the current and previous year are re-downloaded once their files are more than 30 days old, because Comtrade keeps adding months. `dry_run = TRUE` shows what a run would do without calling the API.
-
-   **Option B -- Copy existing data** from a prior run or shared storage:
-   ```bash
-   cp -r /path/to/comtrade_parquet  data/comtrade_parquet
-   cp    /path/to/all-commodity-codes.csv  data/all-commodity-codes.csv
-   ```
-   Steps 0b and 0c are not needed if you copy a fully built and price-enriched parquet directory.
-
-4. Copy `country_code_frame.csv`, `comtrade_pinksheet_crosswalk.csv`, and `comtrade_qty_codes.csv` to the repo root if not already present.
-
-5. Place manual data files (see "What collaborators need to supply" below).
-
-6. Create and populate `.env` with your API keys.
-
-### Full pipeline run
+### Full run, bronze to silver
 
 ```r
 setwd("geopolitical-risk")  # or open the .Rproj file
 source("run_pipeline.R")
 ```
 
-
-Use `BAYES_ALGO <- "pathfinder"` in `config.R` for development updates.
+Steps: country frame; WDI, WEO, WTO, GDP, population, USGS, UCDP, ViEWS; prices and deflator; Comtrade bronze; silver. Set `RUN_SOURCES`, `RUN_PRICES`, `RUN_COMTRADE` or `RUN_SILVER` to `FALSE` before sourcing to skip a step, and `PIPELINE_DB <- "path"` to write to a copy of the database. A failed step is reported and the run carries on.
 
 ### Partial runs
 
-Each script is self-contained once `con` exists. To re-run only the narrative layer after editing prompt text:
+Each script is self-contained once `config.R` is sourced and `con` exists:
 
 ```r
 source("config.R")
 con <- DBI::dbConnect(duckdb::duckdb(), DB_PATH)
-source("R/compute_narratives.R")
+source("R/compute_silver_comtrade.R")
 DBI::dbDisconnect(con, shutdown = TRUE)
+```
+
+### Tests
+
+```r
+testthat::test_dir("tests/testthat")   # offline: no network, no data/
 ```
 
 ---
 
-## Pipeline execution order
-
-The diagram below shows the dependency chain enforced by `run_pipeline.R`. An arrow means "must complete before."
+## Pipeline order
 
 ```
 [.env + config.R]
         |
-        v
-[country_code_frame.csv] --> [bronze.country_frame]
+[country_code_frame.csv] --> bronze.country_frame
         |
-        |-- Step 0a: ingest_comtrade_download.R  (optional -- downloads CSVs)
-        |-- Step 0b: ingest_comtrade_build.R     (optional -- CSVs to parquet)
-        |-- Step 0c: ingest_price_series.R       (optional -- enriches parquet with prices)
+[Comtrade, run_comtrade_update.R]
+  ingest_comtrade_download.R -> ingest_comtrade_build.R
         |
-        v
-[Bronze ingest]
-  ingest_imf.R
-  ingest_worldbank.R
-  ingest_wto.R
-  ingest_usgs.R
-  ingest_gdp.R
-  ingest_population.R
-  ingest_comtrade.R    <-- reads price-enriched data/comtrade_parquet/
+[Bronze]
+  ingest_worldbank.R, ingest_imf.R, ingest_wto.R, ingest_gdp.R,
+  ingest_population.R, ingest_usgs.R, ingest_ucdp.R, ingest_views.R
+  ingest_price_series.R   <-- enriches data/comtrade_parquet/ with prices
+  ingest_comtrade.R       <-- reads the enriched parquet
         |
-        v
-[Silver transforms]
-  compute_silver_comtrade.R   <-- group metrics + monthly disruption indicators
-  transform_silver.R
+[Silver]  (reads bronze only)
+  compute_silver_comtrade.R
   compute_silver_usgs.R
-        |
-        v
-[Gold: Bayesian models]
-  compute_bayes_d1_macro.R
-  compute_bayes_d2_annual.R  \
-  compute_bayes_d2_monthly.R  |-- independent, can run in any order
-  compute_bayes_d3_annual.R   |
-  compute_bayes_d3_monthly.R /
-  compute_d4_network.R
-        |
-        v
-[Gold: scoring and annotation]
-  compute_context_layer.R
-  compute_tiers.R
-  compute_changes.R          <-- requires all gold model tables
-        |
-        v
-[Gold: narratives]
-  compute_narratives.R       <-- reads pre-computed changes
+  transform_silver.R
 ```
 
 ---
@@ -295,55 +163,31 @@ The diagram below shows the dependency chain enforced by `run_pipeline.R`. An ar
 
 | Source | Data | Update frequency | Access |
 |---|---|---|---|
-| IMF WEO | GDP, inflation, current account, debt | Twice yearly (Apr/Oct) | Public API |
-| IMF PCPS | Primary commodity prices | Monthly | Public SDMX API |
-| World Bank WDI | Reserves, exchange rates, poverty | Annual (July) | Public API via `wbstats` |
-| World Bank Pink Sheet | Commodity price series | Monthly | Manual Excel download |
-| WTO | Tariff schedules, trade policy | Annual | Public API |
-| UN Comtrade | Bilateral trade flows by HS code | Monthly | Subscription API |
-| USGS MCS | Critical mineral production and reserves | Annual (January) | Public PDF/Excel |
-| US Census Bureau IDB | Country population | Annual | Public API |
+| UN Comtrade | Monthly bilateral trade by HS code | Monthly | API (free tier) |
+| World Bank Pink Sheet | Commodity prices; MUV index | Monthly | Excel download (`download_pink_sheet()`) |
+| IMF primary commodity prices | Prices the Pink Sheet lacks | Monthly | FRED (cached) |
+| World Bank WDI | Reserves, debt, trade, growth, exchange rates | Annual | Public API via `wbstats` |
+| IMF WEO | Current account, debt, fiscal balance, inflation, growth, with projections | Twice yearly | Public API |
+| WTO | Tariff profiles | Annual | Public download |
+| USGS MCS | Critical mineral production and reserves | Annual (January) | ScienceBase via `sbtools` |
+| US Census Bureau IDB | Population | Annual | Public API |
+| UCDP | Organized violence events (GED, Candidate) | Annual and monthly | Public download |
+| ViEWS | Country-month violence forecasts | Monthly | Public API |
 
-### Coverage notes
-
-- Comtrade: 173 countries, 174 HS codes, 2010-present for burn-in; monthly series from 2015 forward
-- USGS: ~50 mineral commodities, country-level mine production
-- World Bank WDI: tariff indicators discontinued July 2025; see `ingest_wto.R` for current sourcing
-- World Bank Pink Sheet: download `CMO-Historical-Data-Monthly.xlsx` from [worldbank.org/en/research/commodity-markets](https://www.worldbank.org/en/research/commodity-markets) and place at `data/raw_pink_sheet_price/`
+Pink Sheet: download `CMO-Historical-Data-Monthly.xlsx` and the annual file from [worldbank.org/en/research/commodity-markets](https://www.worldbank.org/en/research/commodity-markets) into `data/raw_pink_sheet_price/` (or run `download_pink_sheet()`).
 
 ---
 
 ## What collaborators need to supply
 
-The following are excluded from the repository and must be obtained or created locally:
-
 | Item | Why excluded | Where to get it |
 |---|---|---|
-| `data/georisk.duckdb` | Too large; regenerated by pipeline | Run `run_pipeline.R` |
-| `data/comtrade_csv/` | Too large; intermediate download files | Run `ingest_comtrade_download.R` or skip if copying parquet directly |
-| `data/comtrade_parquet/` | Too large; ~10-50 GB depending on history | Run `ingest_comtrade_build.R` + `ingest_price_series.R`, or copy from shared storage |
-| `data/comtrade_summaries/` | Regenerated by build step | Run `ingest_comtrade_build.R` |
-| `data/all-commodity-codes.csv` | Companion to parquet; provided on request | Contact repo maintainer |
-| `R/models/cache/` | Regenerated by brms on first model run | Run pipeline |
-| `data/raw_usgs/` | Auto-created; ScienceBase CSVs cached by ingest script | Run `ingest_usgs.R` (auto-created on first run) |
-| `data/raw_wto/` | Auto-created; WTO tariff ZIPs cached by ingest script | Run `ingest_wto.R` (auto-created on first run) |
-| `data/raw_pink_sheet_price/` | Manually downloaded Excel file; not auto-retrieved | Download `CMO-Historical-Data-Monthly.xlsx` from [worldbank.org/en/research/commodity-markets](https://www.worldbank.org/en/research/commodity-markets) |
-| `data/gdp_raw/` | Local CSV files keyed on gwcode; not auto-retrieved | Contact repo maintainer |
-| `.env` | Contains private API keys | Create from template above |
-
----
-
-## Risk tier definitions
-
-| Tier | Label | Meaning |
-|---|---|---|
-| 5 | Critical | Extreme multi-dimensional stress or single-dimension score >= 0.75 |
-| 4 | Elevated | Broad-based pressure across dimensions |
-| 3 | Guarded | Moderate and rising risk; warrants monitoring |
-| 2 | Moderate | Limited stress; isolated vulnerabilities |
-| 1 | Low | No meaningful stress signals |
-
-Context flags (food import dependence, landlocked status, mineral dependence, etc.) can boost a country one tier when active.
+| `data/georisk.duckdb` | Too large; rebuilt by the pipeline | Run `run_pipeline.R` |
+| `data/comtrade_csv*/`, `data/comtrade_parquet/` | Too large | Run `run_comtrade_update.R`, or copy from shared storage |
+| `data/all-commodity-codes.csv`, `data/comtrade_price_crosswalk.csv` | Companions to the parquet | Contact the repo maintainer |
+| `data/raw_pink_sheet_price/` | Downloaded Excel files | `download_pink_sheet()` |
+| `data/gdp_raw/` | Local CSV files keyed on gwcode | Contact the repo maintainer |
+| `.env` | Private API keys | Create from the template above |
 
 ---
 

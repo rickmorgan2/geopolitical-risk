@@ -1,42 +1,34 @@
 # ingest_usgs.R
 #
-# Bronze-layer ingest: USGS Mineral Commodity Summaries (MCS)
-# World mine production by country and world reserve totals for critical minerals.
+# Bronze-layer ingest: USGS Mineral Commodity Summaries (MCS). Country-level
+# production and reserves for the critical minerals in the crosswalk.
 #
-# -- Data source ----------------------------------------------------------------
-#   USGS National Minerals Information Center, published annually (~January)
-#   Individual commodity CSV files retrieved via the sbtools R package.
-#   https://www.sciencebase.gov/catalog/
+# -- Source --------------------------------------------------------------------
+#   USGS National Minerals Information Center, published each January, through
+#   ScienceBase (sbtools). Editions in USGS_MCS_EDITIONS; editions not yet
+#   published are skipped. Downloads are cached in USGS_RAW_DIR.
+#     MCS 2022-2024  one CSV per commodity (world production and reserves)
+#     MCS 2025       one wide CSV for all commodities
+#     MCS 2026+      one long CSV for all commodities
+#   Each edition gives two years of production (the later one estimated) and
+#   current reserves. Where editions overlap, the latest edition wins.
 #
-# -- Discovery strategy -------------------------------------------------------
-#   Uses sbtools::query_sb_text() to find MCS Data Release parent items by year.
-#   No hardcoded ScienceBase IDs — new MCS editions are picked up automatically.
-#   item_list_children() navigates to individual commodity items.
-#   item_list_files()    retrieves CSV download URLs.
-#   item_file_download() pulls each world production CSV.
-#
-# -- What each MCS edition provides -------------------------------------------
-#   World production CSV: country-level mine production for 2 years
-#     (prior year = actuals; current year = estimates)
-#   Reserves: world total only in CSV; country-level is PDF-only (future phase)
-#
-# -- Time series strategy ------------------------------------------------------
-#   Stacking MCS 2020-2025 gives production back to ~2018.
-#   MCS_YEAR_RANGE controls which editions to fetch.
-#
-# -- Mineral crosswalk notes ---------------------------------------------------
-#   Not all comtrade critical_mineral commodities have a USGS MCS equivalent:
-#     - cermets, ferrocerium          → manufactured products, not in MCS
-#     - borotellurate                 → mapped to tellurium
-#     - cerium                        → mapped to rare earths (aggregate)
-#     - ferromanganese, arsenic sulfide, magnesium sulfate → parent commodity
-#   ~22 of 33 comtrade critical minerals map to a distinct USGS commodity.
+# -- One measure per mineral ---------------------------------------------------
+#   USGS tables carry several production lines for some minerals: mine and
+#   refinery copper, platinum and palladium, ilmenite and rutile, and in MCS
+#   2026 a rounded copy of every line. MINERAL_KEYS fixes which line counts:
+#   mine production by default, smelter or refinery production where that is
+#   what USGS reports for the mineral. Rounded copies are dropped. For
+#   platinum-group metals (platinum + palladium) and titanium mineral
+#   concentrates (ilmenite + rutile) the parts are summed.
 #
 # -- Output tables -------------------------------------------------------------
-#   bronze.usgs_production   country-mineral-year, mine production qty + unit
-#   bronze.usgs_reserves     mineral-edition, world total reserves qty + unit
+#   bronze.usgs_production   iso3c, country_raw, usgs_commodity, comtrade_commodity,
+#                            mcs_edition, year, production, unit, measure, is_estimate
+#   bronze.usgs_reserves     iso3c, country_raw, usgs_commodity, comtrade_commodity,
+#                            mcs_edition, reserves, unit, measure
 #
-# Expects: `con` (DBI connection to georisk.duckdb) from run_pipeline.R
+# Expects: `con` and config.R values (USGS_RAW_DIR, USGS_MCS_EDITIONS).
 
 library(DBI)
 library(sbtools)
@@ -48,31 +40,50 @@ library(purrr)
 library(glue)
 
 if (!exists("con")) stop("No DB connection. Run via run_pipeline.R")
+if (!exists("USGS_RAW_DIR"))      USGS_RAW_DIR      <- "data/raw_usgs"
+if (!exists("USGS_MCS_EDITIONS")) USGS_MCS_EDITIONS <- 2022:as.integer(format(Sys.Date(), "%Y"))
 
-# -- Config ---------------------------------------------------------------------
-
-RAW_DIR <- "data/raw_usgs"
+RAW_DIR <- USGS_RAW_DIR
 dir.create(RAW_DIR, showWarnings = FALSE, recursive = TRUE)
 
-MCS_YEAR_RANGE <- 2022:2026  # editions to fetch; extend to go further back
+# -- Minerals ------------------------------------------------------------------
+# usgs_commodity: the key written to bronze. name_re: matches the USGS commodity
+# name or item title (upper case). measure_pref: production lines to keep, in
+# order of preference ("||" separates alternatives; the first one present in an
+# edition wins). measure_excl: lines never kept. additive: sum the kept lines.
+MINERAL_KEYS <- tribble(
+  ~usgs_commodity,         ~name_re,                          ~measure_pref,                                     ~measure_excl,                         ~additive,
+  "ALUMINUM",              "\\bALUMINUM\\b",                  "smelter production",                              NA,                                    FALSE,
+  "ANTIMONY",              "\\bANTIMONY\\b",                  "mine production",                                 NA,                                    FALSE,
+  "ARSENIC",               "\\bARSENIC\\b",                   "arsenic trioxide||production",                    NA,                                    FALSE,
+  "BARITE",                "\\bBARITE\\b",                    "mine production",                                 NA,                                    FALSE,
+  "BERYLLIUM",             "\\bBERYLLIUM\\b",                 "mine production",                                 NA,                                    FALSE,
+  "BISMUTH",               "\\bBISMUTH\\b",                   "refinery production||mine production",            NA,                                    FALSE,
+  "CHROMIUM",              "\\bCHROMIUM\\b",                  "mine production",                                 NA,                                    FALSE,
+  "COBALT",                "\\bCOBALT\\b",                    "mine production",                                 "refinery",                            FALSE,
+  "COPPER",                "\\bCOPPER\\b",                    "mine production",                                 "refinery",                            FALSE,
+  "FLUORSPAR",             "\\bFLUORSPAR\\b",                 "mine production",                                 NA,                                    FALSE,
+  "GOLD",                  "\\bGOLD\\b",                      "mine production",                                 NA,                                    FALSE,
+  "GRAPHITE",              "\\bGRAPHITE\\b",                  "mine production",                                 NA,                                    FALSE,
+  "LEAD",                  "\\bLEAD\\b",                      "mine production",                                 "refinery",                            FALSE,
+  "LITHIUM",               "\\bLITHIUM\\b",                   "mine production",                                 NA,                                    FALSE,
+  "MAGNESIUM COMPOUNDS",   "\\bMAGNESIUM COMPOUNDS\\b",       "mine production",                                 NA,                                    FALSE,
+  "MAGNESIUM METAL",       "\\bMAGNESIUM METAL\\b",           "smelter production||production",                  NA,                                    FALSE,
+  "MANGANESE",             "\\bMANGANESE\\b",                 "mine production",                                 NA,                                    FALSE,
+  "NICKEL",                "\\bNICKEL\\b",                    "mine production",                                 "refinery",                            FALSE,
+  "PLATINUM-GROUP METALS", "\\bPLATINUM\\b|\\bPALLADIUM\\b",  "mine production.*(platinum|palladium)",          "platinum-group",                      TRUE,
+  "RARE EARTHS",           "\\bRARE EARTHS\\b",               "mine production",                                 NA,                                    FALSE,
+  "SILVER",                "\\bSILVER\\b",                    "mine production",                                 NA,                                    FALSE,
+  "TANTALUM",              "\\bTANTALUM\\b",                  "mine production",                                 NA,                                    FALSE,
+  "TELLURIUM",             "\\bTELLURIUM\\b",                 "^refinery production$||refinery production",      NA,                                    FALSE,
+  "TIN",                   "\\bTIN\\b",                       "mine production",                                 "refinery|smelter",                    FALSE,
+  "TITANIUM",              "\\bTITANIUM\\b",                  "ilmen|rutile",                                    "ilmenite and rutile|sponge|pigment",  TRUE,
+  "TUNGSTEN",              "\\bTUNGSTEN\\b",                  "mine production",                                 NA,                                    FALSE,
+  "ZINC",                  "\\bZINC\\b",                      "mine production",                                 "refinery|smelter",                    FALSE,
+  "ZIRCONIUM AND HAFNIUM", "\\bZIRCONIUM\\b",                 "zirconium mineral concentrates||mine production", NA,                                    FALSE
+)
 
-# -- Mineral crosswalk notes ---------------------------------------------------
-#   Not all comtrade critical_mineral commodities have a USGS MCS equivalent:
-#     - cermets, ferrocerium          → manufactured products, not in MCS
-#     - borotellurate                 → mapped to tellurium
-#     - cerium                        → mapped to rare earths (aggregate)
-#     - ferromanganese, arsenic sulfide, magnesium sulfate → parent commodity
-#   ~22 of 33 comtrade critical minerals map to a distinct USGS commodity.
-#
-# -- Output tables -------------------------------------------------------------
-#   bronze.usgs_production   country-mineral-year, mine production qty + unit
-#   bronze.usgs_reserves     mineral-edition, world total reserves qty + unit
-#
-# Expects: `con` (DBI connection to georisk.duckdb) from run_pipeline.R
-
-# -- Mineral crosswalk ---------------------------------------------------------
-# comtrade commodity_name → USGS MCS commodity name as it appears in ScienceBase
-# NA = no direct USGS MCS equivalent; excluded from download
+# Crosswalk commodity name -> USGS key. NA = no MCS equivalent (manufactured).
 MINERAL_CROSSWALK <- tribble(
   ~comtrade_name,       ~usgs_name,
   "aluminum",           "ALUMINUM",
@@ -102,7 +113,7 @@ MINERAL_CROSSWALK <- tribble(
   "nickel",             "NICKEL",
   "platinum",           "PLATINUM-GROUP METALS",
   "silver",             "SILVER",
-  "tantalum",           "NIOBIUM AND TANTALUM",
+  "tantalum",           "TANTALUM",
   "tin",                "TIN",
   "titanium",           "TITANIUM",
   "tungsten",           "TUNGSTEN",
@@ -110,353 +121,188 @@ MINERAL_CROSSWALK <- tribble(
   "zirconium",          "ZIRCONIUM AND HAFNIUM"
 )
 
-# Unique USGS commodity names to fetch (deduplicated, NAs dropped)
-usgs_targets <- MINERAL_CROSSWALK |>
-  filter(!is.na(usgs_name)) |>
-  distinct(usgs_name) |>
-  pull(usgs_name)
+# -- Helpers -------------------------------------------------------------------
 
-# -- ScienceBase discovery via sbtools -----------------------------------------
+utf8_safe <- function(x) iconv(x, from = "UTF-8", to = "UTF-8", sub = "?")
 
-# Find MCS Data Release parent items for each target year.
-# Title pattern: "Mineral Commodity Summaries {YEAR} Data Release"
-# query_sb_text() searches across title + description fields.
+# First MINERAL_KEYS entry whose name pattern matches; NA when none does
+key_for_name <- function(name) {
+  up <- str_to_upper(utf8_safe(name))
+  vapply(up, \(u) {
+    if (is.na(u)) return(NA_character_)
+    hit <- MINERAL_KEYS$usgs_commodity[str_detect(u, MINERAL_KEYS$name_re)]
+    if (length(hit) == 0) NA_character_ else hit[1]
+  }, character(1), USE.NAMES = FALSE)
+}
+
+clean_num <- function(x) {
+  s <- str_remove_all(coalesce(x, ""), "[,\\s]")
+  s[s %in% c("", "W", "NA", "XX", "-", "--", "—")] <- NA_character_
+  suppressWarnings(as.numeric(s))
+}
+
+# Unit token in old per-commodity column names (Prod_kt_2022, Reserves_t)
+unit_from_token <- function(tok) {
+  map <- c(t = "metric tons", kt = "thousand metric tons", kg = "kilograms",
+           mt = "metric tons", mmt = "million metric tons")
+  out <- unname(map[str_to_lower(tok)])
+  ifelse(is.na(out), tok, out)
+}
+
+# Find the MCS Data Release parent item for one edition
 find_mcs_edition <- function(year) {
   query_text <- glue("Mineral Commodity Summaries {year} Data Release")
   message(sprintf("  Searching ScienceBase: '%s'", query_text))
-
-  results <- tryCatch(
-    query_sb_text(query_text, limit = 100),
-    error = \(e) { warning(glue("SB query failed [{year}]: {e$message}")); NULL }
-  )
+  results <- tryCatch(query_sb_text(query_text, limit = 100),
+                      error = \(e) { warning(glue("SB query failed [{year}]: {e$message}")); NULL })
   if (is.null(results) || length(results) == 0) return(NULL)
-
-  # Title formats by edition:
-  #   2022+:     "Mineral Commodity Summaries 2022 Data Release"
-  #   2020-2021: "U.S. Geological Survey Mineral Commodity Summaries 2020 Data Release"
-  # Individual commodity items look like: "Mineral Commodity Summaries 2024 - COBALT Data Release"
-  # Exclude those by requiring the year to be immediately followed by " Data Release"
-  # (no dash + commodity name in between).
-  matched <- keep(results, \(item) {
-    str_detect(
-      str_to_lower(item$title),
-      glue("mineral commodity summar.*{year}\\s+data release")
-    )
-  })
-
+  # Parent titles: "Mineral Commodity Summaries 2022 Data Release" (2022+) or
+  # "U.S. Geological Survey Mineral Commodity Summaries 2020 Data Release".
+  # Commodity items ("... 2024 - COBALT Data Release") have text in between.
+  matched <- keep(results, \(item) str_detect(str_to_lower(item$title),
+                                              glue("mineral commodity summar.*{year}\\s+data release")))
   if (length(matched) == 0) {
-    warning(glue("  No matching MCS {year} parent item found on ScienceBase"))
+    message(glue("  No MCS {year} parent item on ScienceBase (not yet published?)"))
     return(NULL)
   }
-
-  # Return the first match — should only be one per year
-  item <- matched[[1]]
-  message(sprintf("  Found: '%s' [%s]", item$title, item$id))
-  item
+  message(sprintf("  Found: '%s' [%s]", matched[[1]]$title, matched[[1]]$id))
+  matched[[1]]
 }
 
-# Get commodity child items from an edition's parent sbitem.
-# Returns a tibble of item_id + title for children that look like
-# individual commodity data releases (not the aggregate stats items).
-get_commodity_children <- function(edition_item) {
-  children <- tryCatch(
-    item_list_children(edition_item$id),
-    error = \(e) { warning(glue("item_list_children failed: {e$message}")); NULL }
-  )
-  if (is.null(children) || length(children) == 0) return(NULL)
-
-  tibble(
-    item_id = map_chr(children, "id"),
-    title   = map_chr(children, "title")
-  ) |>
-    # Keep only individual commodity items; drop aggregate/overview items
-    filter(
-      !str_detect(str_to_lower(title),
-                  "salient|industry trend|statistic|overview|appendix|revision")
-    )
-}
-
-# Get world-production CSV file URL for a commodity item.
-# item_list_files() returns a data.frame: fname, size, url, facet
-get_world_production_url <- function(item_id) {
-  files <- tryCatch(
-    item_list_files(item_id),
-    error = \(e) { warning(glue("item_list_files failed [{item_id}]: {e$message}")); NULL }
-  )
-  if (is.null(files) || nrow(files) == 0) return(NULL)
-
-  # Keep only CSVs; prefer "worldproduction" in the name over US salient stats
-  csv_files <- files |>
-    filter(str_detect(str_to_lower(fname), "\\.csv$")) |>
-    filter(!str_detect(str_to_lower(fname), "salient|us-|_us_|usstat|trend|industry"))
-
-  if (nrow(csv_files) == 0) return(NULL)
-
-  # If multiple CSVs remain, prefer the one with "world" in the name
-  world_csv <- csv_files |>
-    arrange(desc(str_detect(str_to_lower(fname), "world"))) |>
-    slice(1)
-
-  world_csv$url
-}
-
-# Download a CSV to local cache using sbtools item_file_download().
-# Falls back to direct URL download if item_file_download not applicable.
+# Download a file to the cache (sbtools first, direct URL as fallback)
 download_csv_cached <- function(item_id, fname, url, dest_dir) {
   dest_path <- file.path(dest_dir, fname)
-  if (file.exists(dest_path)) return(dest_path)   # use cache
-
-  result <- tryCatch(
-    item_file_download(item_id, names = fname, destinations = dest_path),
-    error = \(e) { warning(glue("item_file_download failed: {e$message}")); NULL }
-  )
-
+  if (file.exists(dest_path)) return(dest_path)
+  result <- tryCatch(item_file_download(item_id, names = fname, destinations = dest_path),
+                     error = \(e) { warning(glue("item_file_download failed: {e$message}")); NULL })
+  Sys.sleep(0.3)
   if (!is.null(result) && file.exists(dest_path)) return(dest_path)
-
-  # Fallback: direct URL download
-  tryCatch({
-    download.file(url, dest_path, mode = "wb", quiet = TRUE)
-    dest_path
-  }, error = \(e) {
-    warning(glue("Direct download failed [{fname}]: {e$message}"))
-    NULL
-  })
+  tryCatch({ download.file(url, dest_path, mode = "wb", quiet = TRUE); dest_path },
+           error = \(e) { warning(glue("Direct download failed [{fname}]: {e$message}")); NULL })
 }
 
-# -- Parse world production CSV ------------------------------------------------
-# Actual USGS CSV column structure (observed):
-#   Source, Country, Type, Prod_t_est_2020, Prod_t_est_2021   (MCS 2022)
-#   Source, Country, Type, Prod_t_2021, Prod_t_est_2022,
-#     Prod_notes, Reserves_t, Reserves_notes                   (MCS 2023+)
-#
-# Key differences from naive assumptions:
-#   - Year columns are Prod_t_YYYY or Prod_t_est_YYYY, not bare YYYY
-#   - is_estimate flag comes from "_est_" in column name, not "e" suffix on value
-#   - MCS 2023+ includes Reserves_t per country — country-level reserves!
-#   - Unit is in the Type column values, not in column headers
+# -- Parsers: every format -> one long table -----------------------------------
+# Columns: country_raw, name, mcs_edition, stat ("production" / "reserves"),
+#          year (NA for reserves), value, unit, measure, is_estimate
 
-parse_world_production <- function(csv_path, usgs_commodity, mcs_edition) {
-  raw <- tryCatch(
-    read_csv(csv_path, col_types = cols(.default = "c"), show_col_types = FALSE),
-    error = \(e) { warning(glue("Parse failed [{csv_path}]: {e$message}")); NULL }
-  )
+# MCS 2022-2024: one file per commodity.
+#   Source, Country, Type, Prod_t_2021, Prod_t_est_2022, Prod_notes, Reserves_t, ...
+#   The unit is in the column name (t, kt, kg); the production line in Type.
+parse_mcs_per_commodity <- function(csv_path, name, mcs_edition) {
+  raw <- tryCatch(read_csv(csv_path, col_types = cols(.default = "c"), show_col_types = FALSE),
+                  error = \(e) { warning(glue("Parse failed [{csv_path}]: {e$message}")); NULL })
   if (is.null(raw) || nrow(raw) == 0) return(NULL)
-
-  # Drop unnamed trailing columns (e.g. ...9, ...10) that appear in some editions
   raw <- raw |> select(-matches("^\\.\\.\\.\\d+$"))
+  country_col <- names(raw)[str_detect(str_to_lower(names(raw)), "country")][1]
+  if (is.na(country_col)) return(NULL)
+  measure <- if ("Type" %in% names(raw)) utf8_safe(str_trim(raw$Type)) else "mine production"
+  rows <- tibble(country_raw = raw[[country_col]], measure = measure) |>
+    bind_cols(raw |> select(matches("^(Prod|Reserves)_", ignore.case = TRUE)))
+  rows <- rows |> filter(!is.na(country_raw), country_raw != "")
 
-  # Country column: always "Country" in observed files; keep fallback
-  country_col <- names(raw)[str_detect(str_to_lower(names(raw)), "^country")][1]
-  if (is.na(country_col)) {
-    warning(glue("Cannot identify country column in {basename(csv_path)}"))
-    return(NULL)
+  prod_cols <- names(rows)[str_detect(names(rows), regex("^Prod_[a-z]+_.*20[0-9]{2}", ignore_case = TRUE))]
+  prod <- NULL
+  if (length(prod_cols) > 0) {
+    prod <- rows |>
+      select(country_raw, measure, all_of(prod_cols)) |>
+      pivot_longer(all_of(prod_cols), names_to = "col", values_to = "value_raw") |>
+      transmute(country_raw, name = name, mcs_edition = as.integer(mcs_edition),
+                stat = "production",
+                year = as.integer(str_extract(col, "20[0-9]{2}")),
+                value = clean_num(value_raw),
+                unit = unit_from_token(str_match(col, regex("^Prod_([a-z]+)_", ignore_case = TRUE))[, 2]),
+                measure,
+                is_estimate = str_detect(col, regex("_est_", ignore_case = TRUE)))
   }
-
-  # Year columns: Prod_t_YYYY, Prod_kt_YYYY, Prod_t_est_YYYY, Prod_kt_Est_YYYY etc.
-  # Unit (t vs kt) embedded in column name; captured for the unit field below.
-  year_cols <- names(raw)[str_detect(names(raw), regex("^Prod_[a-z]+_.*20[0-9]{2}", ignore_case = TRUE))]
-
-  if (length(year_cols) == 0) {
-    warning(glue("No year columns found in {basename(csv_path)}"))
-    return(NULL)
-  }
-
-  # Unit: extract from the Type column (e.g. "metric tons of contained cobalt")
-  # Use the most common non-NA value
-  # Guard: Type column absent in some per-commodity CSVs
-  unit <- if ("Type" %in% names(raw)) {
-    raw$Type |> na.omit() |> (\(x) names(sort(table(x), decreasing = TRUE))[1])()
-  } else NULL
-  if (is.null(unit) || length(unit) == 0) unit <- "see source"
-
-  # Exclude world/total summary rows from production data
-  prod_rows <- raw |>
-    filter(
-      !is.na(.data[[country_col]]),
-      .data[[country_col]] != "",
-      !str_detect(.data[[country_col]],
-                  regex("world|total|^note|^source|^unit|^data", ignore_case = TRUE))
-    )
-
-  # Pivot production year columns to long format
-  prod_long <- prod_rows |>
-    select(country_raw = all_of(country_col), all_of(year_cols)) |>
-    pivot_longer(
-      cols      = all_of(year_cols),
-      names_to  = "year_raw",
-      values_to = "value_raw"
-    ) |>
-    mutate(
-      year        = as.integer(str_extract(year_raw, "20[0-9]{2}")),
-      is_estimate = str_detect(year_raw, regex("_est_", ignore_case = TRUE)),
-      value_clean = str_remove_all(value_raw %||% "", "[,\\s]"),
-      value_clean = na_if(value_clean, "W"),         # W = withheld
-      value_clean = na_if(value_clean, "—"),
-      value_clean = na_if(value_clean, "--"),
-      value_clean = na_if(value_clean, "-"),
-      production  = suppressWarnings(as.numeric(value_clean)),
-      unit           = unit,
-      usgs_commodity = usgs_commodity,
-      mcs_edition    = as.integer(mcs_edition)
-    ) |>
-    filter(!is.na(country_raw), !is.na(year)) |>
-    select(country_raw, usgs_commodity, mcs_edition, year, production, unit, is_estimate)
-
-  # Country-level reserves — present in MCS 2023+ as Reserves_t column
-  # This is a significant upgrade over world totals only
-  reserves <- NULL
-  reserves_col <- names(raw)[str_detect(names(raw), regex("^Reserves_[a-z]+$", ignore_case = TRUE))][1]
-
-  if (!is.na(reserves_col)) {
-    reserves <- prod_rows |>
-      select(country_raw = all_of(country_col), reserves_raw = all_of(reserves_col)) |>
-      mutate(
-        reserves_clean = str_remove_all(reserves_raw %||% "", "[,\\s]"),
-        reserves_clean = na_if(reserves_clean, "W"),
-        reserves_clean = na_if(reserves_clean, "—"),
-        reserves_clean = na_if(reserves_clean, "--"),
-        reserves_clean = na_if(reserves_clean, "-"),
-        reserves       = suppressWarnings(as.numeric(reserves_clean)),
-        usgs_commodity = usgs_commodity,
-        mcs_edition    = as.integer(mcs_edition),
-        unit           = unit
-      ) |>
-      filter(!is.na(country_raw), !is.na(reserves)) |>
-      select(country_raw, usgs_commodity, mcs_edition, reserves, unit)
-  }
-
-  list(production = prod_long, reserves = reserves)
-}
-
-# -- Parse MCS 2025 consolidated CSV -------------------------------------------
-# Format: single wide file covering all commodities
-# Columns: SOURCE, COMMODITY, COUNTRY, TYPE, UNIT_MEAS,
-#          PROD_2023, PROD_EST_ 2024 (note space), PROD_NOTES,
-#          CAP_2023, CAP_EST_ 2024, CAP_NOTES, RESERVES_2024, RESERVE_NOTES
-
-parse_mcs2025_consolidated <- function(csv_path, usgs_targets, mcs_edition) {
-  raw <- tryCatch(
-    read_csv(csv_path, col_types = cols(.default = "c"), show_col_types = FALSE),
-    error = \(e) { warning(glue("Parse failed [{csv_path}]: {e$message}")); NULL }
-  )
-  if (is.null(raw) || nrow(raw) == 0) return(list(production = NULL, reserves = NULL))
-
-  # Normalize column names — strip internal spaces (e.g. "PROD_EST_ 2024")
-  names(raw) <- str_replace_all(names(raw), "\\s+", "_")
-
-  # Filter to target commodities (case-insensitive match against COMMODITY column)
-  raw <- raw |>
-    filter(map_lgl(COMMODITY, \(c) any(str_detect(str_to_upper(c), usgs_targets))))
-
-  if (nrow(raw) == 0) return(list(production = NULL, reserves = NULL))
-
-  # Production year columns: PROD_2023, PROD_EST_2024 etc.
-  year_cols <- names(raw)[str_detect(names(raw), regex("^PROD(_EST)?_20[0-9]{2}$", ignore_case = TRUE))]
-
-  production <- NULL
-  if (length(year_cols) > 0) {
-    production <- raw |>
-      select(country_raw = COUNTRY, COMMODITY, unit = UNIT_MEAS, all_of(year_cols)) |>
-      pivot_longer(all_of(year_cols), names_to = "year_raw", values_to = "value_raw") |>
-      mutate(
-        usgs_commodity = map_chr(COMMODITY, \(c) {
-          hit <- usgs_targets[str_detect(str_to_upper(c), usgs_targets)]
-          if (length(hit) == 0) NA_character_ else hit[1]
-        }),
-        year        = as.integer(str_extract(year_raw, "20[0-9]{2}")),
-        is_estimate = str_detect(year_raw, regex("EST", ignore_case = TRUE)),
-        value_clean = str_remove_all(value_raw %||% "", "[,\\s]"),
-        value_clean = na_if(value_clean, "NA"),
-        production  = suppressWarnings(as.numeric(value_clean)),
-        mcs_edition = as.integer(mcs_edition)
-      ) |>
-      filter(!is.na(usgs_commodity), !is.na(country_raw), !is.na(year)) |>
-      select(country_raw, usgs_commodity, mcs_edition, year, production, unit, is_estimate)
-  }
-
-  # Reserves: RESERVES_2024 column — country-level
-  res_col <- names(raw)[str_detect(names(raw), regex("^RESERVES?_20[0-9]{2}$", ignore_case = TRUE))][1]
-  reserves <- NULL
+  res_col <- names(rows)[str_detect(names(rows), regex("^Reserves_[a-z]+$", ignore_case = TRUE))][1]
+  res <- NULL
   if (!is.na(res_col)) {
-    res_year <- as.integer(str_extract(res_col, "20[0-9]{2}"))
-    reserves <- raw |>
-      select(country_raw = COUNTRY, COMMODITY, unit = UNIT_MEAS, reserves_raw = all_of(res_col)) |>
-      mutate(
-        usgs_commodity = map_chr(COMMODITY, \(c) {
-          hit <- usgs_targets[str_detect(str_to_upper(c), usgs_targets)]
-          if (length(hit) == 0) NA_character_ else hit[1]
-        }),
-        reserves    = suppressWarnings(as.numeric(str_remove_all(reserves_raw %||% "", "[,\\s]"))),
-        mcs_edition = as.integer(mcs_edition)
-      ) |>
-      filter(!is.na(usgs_commodity), !is.na(country_raw), !is.na(reserves)) |>
-      select(country_raw, usgs_commodity, mcs_edition, reserves, unit)
+    res <- rows |>
+      transmute(country_raw, name = name, mcs_edition = as.integer(mcs_edition),
+                stat = "reserves", year = NA_integer_,
+                value = clean_num(.data[[res_col]]),
+                unit = unit_from_token(str_match(res_col, regex("^Reserves_([a-z]+)$", ignore_case = TRUE))[, 2]),
+                measure, is_estimate = FALSE)
   }
-
-  list(production = production, reserves = reserves)
+  bind_rows(prod, res)
 }
 
-# -- Parse MCS 2026 consolidated CSV -------------------------------------------
-# Format: single long file covering all commodities
-# Key columns: Section, Commodity, Country, Statistics, Unit, Year, Value
-# World production rows: Section contains "World" and Statistics == "Production"
-# World reserves rows:   Section contains "World" and Statistics == "Reserves"
-
-parse_mcs2026_consolidated <- function(csv_path, usgs_targets, mcs_edition) {
-  raw <- tryCatch(
-    read_csv(csv_path, col_types = cols(.default = "c"), show_col_types = FALSE),
-    error = \(e) { warning(glue("Parse failed [{csv_path}]: {e$message}")); NULL }
-  )
-  if (is.null(raw) || nrow(raw) == 0) return(list(production = NULL, reserves = NULL))
-
-  # Filter to world-level rows (exclude US salient stats)
-  world_rows <- raw |>
-    filter(str_detect(Section, regex("world", ignore_case = TRUE))) |>
-    filter(map_lgl(Commodity, \(c) any(str_detect(str_to_upper(c), usgs_targets)))) |>
-    mutate(
-      usgs_commodity = map_chr(Commodity, \(c) {
-        hit <- usgs_targets[str_detect(str_to_upper(c), usgs_targets)]
-        if (length(hit) == 0) NA_character_ else hit[1]
-      }),
-      year        = suppressWarnings(as.integer(Year)),
-      value_clean = str_remove_all(Value %||% "", "[,\\s]"),
-      value_num   = suppressWarnings(as.numeric(value_clean)),
-      mcs_edition = as.integer(mcs_edition)
-    ) |>
-    filter(!is.na(usgs_commodity), !is.na(Country), !is.na(year), !is.na(value_num))
-
-  production <- world_rows |>
-    filter(str_detect(str_to_lower(Statistics), "^production")) |>
-    transmute(
-      country_raw    = Country,
-      usgs_commodity,
-      mcs_edition,
-      year,
-      production     = value_num,
-      unit           = Unit,
-      is_estimate    = FALSE   # 2026 format doesn't flag estimates explicitly
-    )
-
-  reserves <- world_rows |>
-    filter(str_detect(str_to_lower(Statistics), "^reserves?")) |>
-    # Keep most recent year per country-commodity (may have multiple years)
-    group_by(Country, usgs_commodity) |>
-    slice_max(year, n = 1, with_ties = FALSE) |>
-    ungroup() |>
-    transmute(
-      country_raw    = Country,
-      usgs_commodity,
-      mcs_edition,
-      reserves       = value_num,
-      unit           = Unit
-    )
-
-  list(
-    production = if (nrow(production) > 0) production else NULL,
-    reserves   = if (nrow(reserves)   > 0) reserves   else NULL
-  )
+# MCS 2025: one wide file.
+#   SOURCE, COMMODITY, COUNTRY, TYPE, UNIT_MEAS, PROD_2023, PROD_EST_ 2024,
+#   PROD_NOTES, CAP_..., RESERVES_2024, RESERVE_NOTES
+parse_mcs2025 <- function(csv_path, mcs_edition) {
+  raw <- tryCatch(read_csv(csv_path, col_types = cols(.default = "c"), show_col_types = FALSE),
+                  error = \(e) { warning(glue("Parse failed [{csv_path}]: {e$message}")); NULL })
+  if (is.null(raw) || nrow(raw) == 0) return(NULL)
+  names(raw) <- str_replace_all(names(raw), "\\s+", "_")
+  raw <- raw |> mutate(COMMODITY = utf8_safe(COMMODITY), TYPE = utf8_safe(TYPE))
+  prod_cols <- names(raw)[str_detect(names(raw), regex("^PROD(_EST)?_+20[0-9]{2}$", ignore_case = TRUE))]
+  prod <- raw |>
+    select(country_raw = COUNTRY, name = COMMODITY, measure = TYPE, unit = UNIT_MEAS, all_of(prod_cols)) |>
+    pivot_longer(all_of(prod_cols), names_to = "col", values_to = "value_raw") |>
+    transmute(country_raw, name, mcs_edition = as.integer(mcs_edition), stat = "production",
+              year = as.integer(str_extract(col, "20[0-9]{2}")), value = clean_num(value_raw),
+              unit, measure, is_estimate = str_detect(col, regex("EST", ignore_case = TRUE)))
+  res_col <- names(raw)[str_detect(names(raw), regex("^RESERVES?_20[0-9]{2}$", ignore_case = TRUE))][1]
+  res <- NULL
+  if (!is.na(res_col)) {
+    res <- raw |>
+      transmute(country_raw = COUNTRY, name = COMMODITY, mcs_edition = as.integer(mcs_edition),
+                stat = "reserves", year = NA_integer_, value = clean_num(.data[[res_col]]),
+                unit = UNIT_MEAS, measure = TYPE, is_estimate = FALSE)
+  }
+  bind_rows(prod, res)
 }
 
+# MCS 2026 and later: one long file.
+#   MCS chapter, Section, Commodity, Country, Statistics, Statistics_detail,
+#   Unit, Year, Value, Notes. World tables: Section contains "World".
+parse_mcs2026 <- function(csv_path, mcs_edition) {
+  raw <- tryCatch(read_csv(csv_path, col_types = cols(.default = "c"), show_col_types = FALSE),
+                  error = \(e) { warning(glue("Parse failed [{csv_path}]: {e$message}")); NULL })
+  if (is.null(raw) || nrow(raw) == 0) return(NULL)
+  raw |>
+    mutate(Section = utf8_safe(Section), Commodity = utf8_safe(Commodity),
+           Statistics = utf8_safe(Statistics), Statistics_detail = utf8_safe(Statistics_detail)) |>
+    filter(str_detect(Section, regex("world", ignore_case = TRUE)),
+           str_detect(Statistics, regex("^(production|reserves?)", ignore_case = TRUE))) |>
+    transmute(country_raw = Country, name = Commodity, mcs_edition = as.integer(mcs_edition),
+              stat = if_else(str_detect(Statistics, regex("^reserve", ignore_case = TRUE)),
+                             "reserves", "production"),
+              year = suppressWarnings(as.integer(str_extract(Year, "20[0-9]{2}"))),
+              value = clean_num(Value), unit = Unit,
+              measure = coalesce(Statistics_detail, Statistics),
+              is_estimate = str_detect(coalesce(Statistics_detail, ""), regex("estimat", ignore_case = TRUE)))
+}
+
+# Keep the production lines MINERAL_KEYS names for each mineral (see header)
+select_measures <- function(df) {
+  df <- df |>
+    left_join(MINERAL_KEYS |> select(usgs_commodity, measure_pref, measure_excl, additive),
+              by = "usgs_commodity") |>
+    mutate(m = str_to_lower(coalesce(measure, ""))) |>
+    filter(!str_detect(m, "rounded"),
+           is.na(measure_excl) | !str_detect(m, coalesce(measure_excl, "$^")))
+  prod <- df |> filter(stat == "production") |>
+    group_by(usgs_commodity, mcs_edition) |>
+    group_modify(\(d, g) {
+      for (p in strsplit(d$measure_pref[1], "||", fixed = TRUE)[[1]]) {
+        hit <- str_detect(d$m, p)
+        if (any(hit)) return(d[hit, ])
+      }
+      d[0, ]
+    }) |>
+    ungroup()
+  bind_rows(prod, df |> filter(stat == "reserves")) |> select(-m, -measure_pref, -measure_excl)
+}
+
+# Normalize country names before the ISO3 lookup: re-encode strings that are not
+# valid UTF-8 (a garbled Cote d'Ivoire in MCS 2026), turn non-breaking spaces
+# into spaces (MCS 2026 writes "United<U+00A0>States") and squish whitespace
+normalize_country <- function(x) {
+  y <- ifelse(validUTF8(x), x, iconv(x, from = "latin1", to = "UTF-8", sub = "byte"))
+  str_squish(gsub(" ", " ", y, fixed = TRUE))
+}
 
 # USGS uses natural-language country names, often differing from ISO standards.
 # This covers the most common USGS naming quirks for mineral-producing countries.
@@ -576,238 +422,193 @@ USGS_COUNTRY_MAP <- c(
   "Other"                             = NA_character_
 )
 
-# -- Main ingest ---------------------------------------------------------------
+# ISO3 lookup: the map above first, then countrycode for names it lacks.
+# Names mapped to NA on purpose (territories, "Other countries") stay NA.
+map_usgs_country <- function(x) {
+  norm <- normalize_country(x)
+  iso  <- coalesce(unname(USGS_COUNTRY_MAP[x]), unname(USGS_COUNTRY_MAP[norm]))
+  on_purpose <- x %in% names(USGS_COUNTRY_MAP) | norm %in% names(USGS_COUNTRY_MAP)
+  need <- is.na(iso) & !on_purpose &
+    !str_detect(str_to_lower(coalesce(norm, "")), "other|total|world|undistrib")
+  if (any(need) && requireNamespace("countrycode", quietly = TRUE)) {
+    plain <- str_remove(norm[need], "\\s*\\(.*\\)\\s*$")
+    iso[need] <- suppressWarnings(countrycode::countrycode(plain, "country.name", "iso3c"))
+  }
+  iso
+}
 
-message(glue("--- USGS MCS: fetching {length(MCS_YEAR_RANGE)} editions via sbtools ---"))
-message(glue("  Targeting {length(usgs_targets)} commodities"))
-message("  Excluded (no MCS equivalent): ",
-        paste(filter(MINERAL_CROSSWALK, is.na(usgs_name))$comtrade_name, collapse = ", "))
+# -- Fetch every edition ---------------------------------------------------------
 
-all_production <- list()
-all_reserves   <- list()
+message(glue("--- USGS MCS: editions {min(USGS_MCS_EDITIONS)}-{max(USGS_MCS_EDITIONS)} via sbtools ---"))
+message(glue("  {nrow(MINERAL_KEYS)} minerals"))
 
-for (yr in MCS_YEAR_RANGE) {
+parsed <- list()
 
+for (yr in USGS_MCS_EDITIONS) {
   edition_item <- find_mcs_edition(yr)
   if (is.null(edition_item)) next
 
-  children_raw <- tryCatch(
-    item_list_children(edition_item$id),
-    error = \(e) { warning(glue("item_list_children failed [{yr}]: {e$message}")); NULL }
-  )
+  # limit: the default returns only the first 20 of ~90 commodity items
+  children_raw <- tryCatch(item_list_children(edition_item$id, limit = 1000),
+                           error = \(e) { warning(glue("item_list_children failed [{yr}]: {e$message}")); NULL })
   if (is.null(children_raw) || length(children_raw) == 0) {
-    warning(glue("  MCS {yr}: no children found"))
-    next
+    warning(glue("  MCS {yr}: no children found")); next
   }
 
-  # Format changed in 2025: per-commodity CSVs → single consolidated file
-  fmt <- if (yr <= 2024) "per_commodity" else "consolidated"
-  message(glue("  MCS {yr}: format = {fmt}"))
-
-  # -- Per-commodity format (MCS 2022-2024) ----------------------------------
-  if (fmt == "per_commodity") {
-
-    children <- tibble(
-      item_id = map_chr(children_raw, "id"),
-      title   = map_chr(children_raw, "title")
-    ) |>
+  if (yr <= 2024) {
+    # -- One item per commodity (MCS 2022-2024) --------------------------------
+    children <- tibble(item_id = map_chr(children_raw, "id"),
+                       title   = map_chr(children_raw, "title")) |>
       filter(!str_detect(str_to_lower(title),
                          "salient|industry trend|statistic|overview|appendix|revision")) |>
-      mutate(
-        matched_commodity = map_chr(title, \(t) {
-          hit <- usgs_targets[str_detect(str_to_upper(t), str_to_upper(usgs_targets))]
-          if (length(hit) == 0) NA_character_ else hit[1]
-        })
-      ) |>
-      filter(!is.na(matched_commodity))
-
-    message(glue("  MCS {yr}: matched {nrow(children)} commodity items"))
+      mutate(usgs_commodity = key_for_name(title)) |>
+      filter(!is.na(usgs_commodity))
+    message(glue("  MCS {yr}: {length(children_raw)} items, {nrow(children)} for {n_distinct(children$usgs_commodity)} minerals"))
 
     for (i in seq_len(nrow(children))) {
-      row     <- children[i, ]
-      mineral <- row$matched_commodity
-      iid     <- row$item_id
-
-      files <- tryCatch(
-        item_list_files(iid),
-        error = \(e) { warning(glue("item_list_files failed [{iid}]: {e$message}")); NULL }
-      )
+      files <- tryCatch(item_list_files(children$item_id[i]),
+                        error = \(e) { warning(glue("item_list_files failed [{children$item_id[i]}]: {e$message}")); NULL })
       if (is.null(files) || nrow(files) == 0) next
-
       csv_files <- files |>
-        filter(str_detect(str_to_lower(fname), "\\.csv$")) |>
-        filter(!str_detect(str_to_lower(fname), "salient|us-|_us_|usstat|trend|industry"))
-
+        filter(str_detect(str_to_lower(fname), "\\.csv$"),
+               !str_detect(str_to_lower(fname), "salient|us-|_us_|usstat|trend|industry"))
       if (nrow(csv_files) == 0) next
-
-      target_file <- csv_files |>
-        arrange(desc(str_detect(str_to_lower(fname), "world"))) |>
-        slice(1)
-
-      local_path <- download_csv_cached(iid, target_file$fname, target_file$url, RAW_DIR)
-      if (is.null(local_path)) next
-
-      parsed <- parse_world_production(local_path, mineral, yr)
-      if (!is.null(parsed$production)) all_production[[glue("{yr}_{mineral}")]] <- parsed$production
-      if (!is.null(parsed$reserves))   all_reserves[[glue("{yr}_{mineral}")]]   <- parsed$reserves
-
-      Sys.sleep(0.3)
+      target <- csv_files |> arrange(desc(str_detect(str_to_lower(fname), "world"))) |> slice(1)
+      path <- download_csv_cached(children$item_id[i], target$fname, target$url, RAW_DIR)
+      if (is.null(path)) next
+      parsed[[paste(yr, children$item_id[i])]] <- tryCatch(
+        parse_mcs_per_commodity(path, children$usgs_commodity[i], yr),
+        error = \(e) { warning(glue("  {basename(path)} not parsed: {e$message}")); NULL })
     }
 
-  # -- Consolidated format (MCS 2025+) ---------------------------------------
   } else {
-
-    # Find the child item containing world production/reserves data
-    world_item <- keep(children_raw, \(ch) {
-      str_detect(str_to_lower(ch$title),
-                 "world production|world.*data|commodity.*data|commodity.*salient")
-    })
-
-    if (length(world_item) == 0) {
-      warning(glue("  MCS {yr}: cannot identify world data child item"))
-      next
+    # -- One file for all commodities (MCS 2025 on) -----------------------------
+    # The edition also lists ~90 single-commodity items with their own CSVs, so
+    # pick the file by name: MCS2025_World_Data.csv, MCS2026_Commodities_Data.csv
+    candidates <- keep(children_raw, \(ch) str_detect(str_to_lower(ch$title),
+      "world production|world.*data|commodit.*data"))
+    hit <- NULL
+    for (ch in candidates) {
+      files <- tryCatch(item_list_files(ch$id),
+                        error = \(e) { warning(glue("item_list_files failed [{ch$id}]: {e$message}")); NULL })
+      if (is.null(files) || nrow(files) == 0) next
+      csv_file <- files |>
+        filter(str_detect(str_to_lower(fname), "^mcs\\d{4}_(world|commodities)_data\\.csv$")) |>
+        slice(1)
+      if (nrow(csv_file) == 1) { hit <- list(id = ch$id, file = csv_file); break }
     }
-    world_item <- world_item[[length(world_item)]]  # take last if multiple
-
-    files <- tryCatch(
-      item_list_files(world_item$id),
-      error = \(e) { warning(glue("item_list_files failed [{world_item$id}]: {e$message}")); NULL }
-    )
-    if (is.null(files) || nrow(files) == 0) next
-
-    csv_file <- files |>
-      filter(str_detect(str_to_lower(fname), "\\.csv$")) |>
-      slice(1)
-
-    if (nrow(csv_file) == 0) next
-
-    dest_path <- file.path(RAW_DIR, glue("mcs{yr}_consolidated_{csv_file$fname}"))
-    local_path <- download_csv_cached(world_item$id, csv_file$fname, csv_file$url, RAW_DIR)
-    if (is.null(local_path)) next
-
-    parsed <- if (yr == 2025) {
-      parse_mcs2025_consolidated(local_path, usgs_targets, yr)
-    } else {
-      parse_mcs2026_consolidated(local_path, usgs_targets, yr)  # 2026+ long format
+    if (is.null(hit)) {
+      warning(glue("  MCS {yr}: no MCS{yr}_World_Data / _Commodities_Data CSV found; edition skipped")); next
     }
-    if (!is.null(parsed$production)) all_production[[glue("{yr}_consolidated")]] <- parsed$production
-    if (!is.null(parsed$reserves))   all_reserves[[glue("{yr}_consolidated")]]   <- parsed$reserves
+    path <- download_csv_cached(hit$id, hit$file$fname, hit$file$url, RAW_DIR)
+    if (is.null(path)) next
+    out <- tryCatch(if (yr == 2025) parse_mcs2025(path, yr) else parse_mcs2026(path, yr),
+                    error = \(e) { warning(glue("  MCS {yr}: {basename(path)} not parsed: {e$message}")); NULL })
+    if (is.null(out)) next
+    parsed[[as.character(yr)]] <- out
+    message(glue("  MCS {yr}: {basename(path)}, {nrow(out)} rows"))
   }
 }
 
-# -- Assemble and clean production table ---------------------------------------
+if (length(parsed) == 0) stop("No USGS data retrieved -- check ScienceBase connectivity")
 
-if (length(all_production) == 0) stop("No production data retrieved — check ScienceBase connectivity")
+# -- Select one measure per mineral and map countries ------------------------------
 
-production_raw <- list_rbind(all_production)
+long <- list_rbind(parsed) |>
+  mutate(usgs_commodity = coalesce(
+           if_else(name %in% MINERAL_KEYS$usgs_commodity, name, NA_character_),
+           key_for_name(name))) |>
+  filter(!is.na(usgs_commodity), !is.na(value)) |>
+  select_measures() |>
+  mutate(iso3c = map_usgs_country(country_raw),
+         # Unit labels the source gets wrong (the values are right):
+         # - MCS 2025 labels titanium concentrates "metric tons", but the values
+         #   are thousand metric tons: for 2024, the year MCS 2025 and 2026
+         #   share, rutile reads 200 / 200 (AUS), 100 / 102 (ZAF), 8 / 9 (MOZ),
+         #   and MCS 2026 says thousand metric tons.
+         # - The per-commodity chromium files (MCS 2023-2024) label chromite
+         #   "metric tons" (Prod_t_ columns), but South Africa's 18,000-18,600
+         #   is thousand metric tons: MCS 2025 gives 19,700 thousand metric tons
+         #   for 2023.
+         unit = case_when(
+           usgs_commodity == "TITANIUM" & mcs_edition == 2025L ~ "thousand metric tons",
+           usgs_commodity == "CHROMIUM" & mcs_edition <= 2024L ~ "thousand metric tons",
+           TRUE ~ unit))
 
-# Normalize country_raw before ISO3 lookup:
-#   iconv repairs mojibake variants (e.g. garbled Cote d'Ivoire from MCS 2026)
-normalize_country <- function(x) iconv(x, from = "latin1", to = "UTF-8", sub = "byte") |> str_trim()
-
-# Apply ISO3 crosswalk; flag unknowns rather than silently dropping
-production_clean <- production_raw |>
-  mutate(
-    country_raw_norm = normalize_country(country_raw),
-    iso3c = coalesce(USGS_COUNTRY_MAP[country_raw], USGS_COUNTRY_MAP[country_raw_norm]),
-    iso3c_missing = is.na(iso3c) & !str_detect(
-      str_to_lower(country_raw),
-      "other|total|world|undistrib"
-    )
-  )
-
-# Report unmapped country names — add to USGS_COUNTRY_MAP as needed
-unmapped <- production_clean |>
-  filter(iso3c_missing) |>
-  distinct(country_raw) |>
-  pull(country_raw)
-
-if (length(unmapped) > 0) {
-  message("  Unmapped country names (add to USGS_COUNTRY_MAP if needed):")
-  walk(unmapped, ~ message(glue("    \"{.x}\" = NA_character_,")))
+# A mineral whose unit label changes between editions needs a look: report it
+unit_changes <- long |> filter(stat == "production") |>
+  distinct(usgs_commodity, mcs_edition, unit) |>
+  group_by(usgs_commodity) |> filter(n_distinct(unit) > 1) |> ungroup()
+if (nrow(unit_changes) > 0) {
+  message("  CHECK: unit labels differ between editions (values may need a fix):")
+  print(unit_changes |> arrange(usgs_commodity, mcs_edition), n = 50)
 }
 
-# Join back comtrade commodity names (one USGS commodity may map to multiple)
-production_final <- production_clean |>
-  filter(!is.na(iso3c)) |>          # drop world totals and unknowns
-  left_join(
-    MINERAL_CROSSWALK |> filter(!is.na(usgs_name)),
-    by = c("usgs_commodity" = "usgs_name"),
-    relationship = "many-to-many"
-  ) |>
-  select(
-    iso3c,
-    country_raw,                     # original USGS name retained for reference
-    usgs_commodity,
-    comtrade_commodity = comtrade_name,
-    mcs_edition,
-    year,
-    production,
-    unit,
-    is_estimate
-  ) |>
-  mutate(pull_ts = Sys.time()) |>
-  # When multiple MCS editions report the same country-commodity-year,
-  # prefer the most recent edition (most revised data)
+unmapped <- long |>
+  filter(is.na(iso3c),
+         !str_detect(str_to_lower(normalize_country(country_raw)), "other|total|world|undistrib")) |>
+  distinct(country_raw) |> pull()
+if (length(unmapped) > 0)
+  message("  Unmapped country names (dropped; add to USGS_COUNTRY_MAP if needed): ",
+          paste(unmapped, collapse = " | "))
+
+if (!exists("COUNTRY_FRAME"))
+  COUNTRY_FRAME <- dbReadTable(con, DBI::Id(schema = "bronze", table = "country_frame"))
+valid_iso3c <- COUNTRY_FRAME$iso3c
+dropped <- sort(setdiff(unique(na.omit(long$iso3c)), valid_iso3c))
+if (length(dropped) > 0)
+  message(sprintf("  %d iso3c(s) not in the country frame (dropped): %s",
+                  length(dropped), paste(dropped, collapse = ", ")))
+long <- long |> filter(iso3c %in% valid_iso3c)
+
+comtrade_names <- MINERAL_CROSSWALK |>
+  filter(!is.na(usgs_name)) |>
+  group_by(usgs_name) |>
+  summarise(comtrade_commodity = paste(sort(unique(comtrade_name)), collapse = "; "), .groups = "drop")
+
+# Production: additive minerals sum their lines; the rest keep one line per
+# country and year (the shortest measure text, i.e. the plain line). Then the
+# latest edition wins for each country, mineral and year.
+production_final <- long |>
+  filter(stat == "production", !is.na(year)) |>
+  distinct(iso3c, usgs_commodity, mcs_edition, year, measure, .keep_all = TRUE) |>
+  group_by(iso3c, usgs_commodity, mcs_edition, year) |>
+  summarise(
+    country_raw = first(country_raw),
+    production  = if (first(additive)) sum(value) else value[which.min(nchar(measure))],
+    unit        = if (first(additive)) first(unit) else unit[which.min(nchar(measure))],
+    measure     = if (first(additive)) paste(sort(unique(measure)), collapse = " + ")
+                  else measure[which.min(nchar(measure))],
+    is_estimate = any(is_estimate),
+    .groups = "drop") |>
   group_by(iso3c, usgs_commodity, year) |>
   slice_max(mcs_edition, n = 1, with_ties = FALSE) |>
   ungroup() |>
+  left_join(comtrade_names, by = c("usgs_commodity" = "usgs_name")) |>
+  select(iso3c, country_raw, usgs_commodity, comtrade_commodity, mcs_edition, year,
+         production, unit, measure, is_estimate) |>
   arrange(usgs_commodity, iso3c, year)
 
-# -- Assemble reserves table ---------------------------------------------------
-# MCS 2023+ includes country-level Reserves_t in the CSV.
-# Earlier editions return NULL for reserves — those years simply won't appear.
-
-reserves_final <- list_rbind(all_reserves) |>
-  mutate(
-    iso3c = USGS_COUNTRY_MAP[country_raw],
-    iso3c_missing = is.na(iso3c) & !str_detect(
-      str_to_lower(country_raw), "other|total|world|undistrib"
-    )
-  ) |>
-  filter(!is.na(iso3c)) |>
-  left_join(
-    MINERAL_CROSSWALK |> filter(!is.na(usgs_name)) |> distinct(usgs_name, comtrade_name),
-    by = c("usgs_commodity" = "usgs_name"),
-    relationship = "many-to-many"
-  ) |>
-  rename(comtrade_commodity = comtrade_name) |>
-  # Keep most recent edition's reserves estimate per country-commodity
+# Reserves: titanium sums ilmenite and rutile; for the rest the largest value
+# per country (platinum-group reserves are reported once, on the platinum
+# line). The latest edition wins.
+reserves_final <- long |>
+  filter(stat == "reserves") |>
+  distinct(iso3c, usgs_commodity, mcs_edition, measure, .keep_all = TRUE) |>
+  group_by(iso3c, usgs_commodity, mcs_edition) |>
+  summarise(
+    country_raw = first(country_raw),
+    reserves    = if (first(usgs_commodity) == "TITANIUM") sum(value) else max(value),
+    unit        = first(unit),
+    measure     = paste(sort(unique(measure)), collapse = " + "),
+    .groups = "drop") |>
   group_by(iso3c, usgs_commodity) |>
   slice_max(mcs_edition, n = 1, with_ties = FALSE) |>
   ungroup() |>
-  mutate(pull_ts = Sys.time()) |>
+  left_join(comtrade_names, by = c("usgs_commodity" = "usgs_name")) |>
+  select(iso3c, country_raw, usgs_commodity, comtrade_commodity, mcs_edition,
+         reserves, unit, measure) |>
   arrange(usgs_commodity, iso3c)
-
-# -- Write to bronze -----------------------------------------------------------
-
-
-# -- Reconcile USGS iso3c to country spine ------------------------------------
-if (!exists("COUNTRY_FRAME")) {
-  COUNTRY_FRAME <- dbReadTable(con, DBI::Id(schema = "bronze", table = "country_frame"))
-}
-valid_iso3c <- COUNTRY_FRAME$iso3c
-
-
-dropped_prod <- sort(unique(production_final$iso3c[!production_final$iso3c %in% valid_iso3c]))
-if (length(dropped_prod) > 0)
-  message(sprintf("  [USGS production] %d iso3c(s) not in frame (dropped): %s",
-                  length(dropped_prod), paste(dropped_prod, collapse = ", ")))
-production_final <- production_final |> filter(iso3c %in% valid_iso3c)
-
-dropped_res <- sort(unique(reserves_final$iso3c[!reserves_final$iso3c %in% valid_iso3c]))
-if (length(dropped_res) > 0)
-  message(sprintf("  [USGS reserves] %d iso3c(s) not in frame (dropped): %s",
-                  length(dropped_res), paste(dropped_res, collapse = ", ")))
-reserves_final <- reserves_final |> filter(iso3c %in% valid_iso3c)
-
-write_bronze <- function(df, table_name, con) {
-  df <- mutate(df, pull_ts = Sys.time())
-  dbExecute(con, "CREATE SCHEMA IF NOT EXISTS bronze")
-  dbWriteTable(con, DBI::Id(schema = "bronze", table = table_name),
-               df, overwrite = TRUE)
-  message(sprintf("  [bronze.%s] %d rows written", table_name, nrow(df)))
-}
 
 write_bronze(production_final, "usgs_production", con)
 write_bronze(reserves_final,   "usgs_reserves",   con)
@@ -816,13 +617,14 @@ write_bronze(reserves_final,   "usgs_reserves",   con)
 
 message("--- USGS MCS ingest complete ---")
 message(sprintf("  Production: %d rows | %d minerals | %d countries | years %d-%d",
-                nrow(production_final),
-                n_distinct(production_final$usgs_commodity),
+                nrow(production_final), n_distinct(production_final$usgs_commodity),
                 n_distinct(production_final$iso3c),
-                min(production_final$year, na.rm = TRUE),
-                max(production_final$year, na.rm = TRUE)))
-message(sprintf("  Reserves (country-level, MCS 2023+): %d rows | %d minerals | %d countries",
-                nrow(reserves_final),
-                n_distinct(reserves_final$usgs_commodity),
+                min(production_final$year), max(production_final$year)))
+message(sprintf("  Reserves: %d rows | %d minerals | %d countries",
+                nrow(reserves_final), n_distinct(reserves_final$usgs_commodity),
                 n_distinct(reserves_final$iso3c)))
-message(sprintf("  Raw CSVs cached: %s", RAW_DIR))
+missing_keys <- setdiff(MINERAL_KEYS$usgs_commodity, production_final$usgs_commodity)
+if (length(missing_keys) > 0)
+  message("  Minerals with no production rows: ", paste(missing_keys, collapse = ", "))
+print(production_final |> count(usgs_commodity, mcs_edition) |>
+        pivot_wider(names_from = mcs_edition, values_from = n, values_fill = 0), n = 40)
