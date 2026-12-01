@@ -6,7 +6,68 @@ Dated entries, newest first. Decisions live in DECISIONS.md; this file records w
 
 ## 2026-11-30
 
-### Pipeline-only scope: cleanup, fixes, monthly Comtrade tables, unit-value index; live database rebuilt (uncommitted; D-040, D-042)
+### Top-ten profiles: collection script, annual data, median profile approved, monthly download started (uncommitted; D-041, D-042)
+
+**Task:** build the top-ten import and export profiles designed in the entry below: collect the annual data, rank the list, get it reviewed, start the monthly series with every partner.
+
+**What changed**
+- **New files:** `R/ingest_comtrade_profiles.R` (483 lines), `run_comtrade_profiles.R` (daily runner), `tests/testthat/test-comtrade-profiles.R` (53 expectations, stubbed API).
+  - Step 1: own annual reports, all HS4 (`AG4`), 10 reporters per call against World; partners' reports for each country-year without an own report.
+  - Step 2: `build_profiles()` writes `data/comtrade_profiles.csv`.
+  - Step 3: monthly, every partner, the profile's codes plus `TOTAL`. Own reports where the main manifest says `ok`; partners' reports where it doesn't, or where it has fewer than 12 months. The manifest's `source` column holds the profile ID.
+  - `profile_fetch()` splits a call at the 100,000-row cap or on HTTP 414 (flow, then reporters, then codes, then periods) and stops on 401, 403 or 429.
+- **`config.R`:** a `PROFILE_*` block (paths, `PROFILE_WINDOW` 2022:2024, `PROFILE_TOP_N` 10, `PROFILE_RANK_STAT` "median", `PROFILE_EXCLUDE_RE` "^99", `PROFILE_YEARS` 2013 on, `PROFILE_APPROVED_ID`).
+- **`R/ingest_comtrade_download.R`:** `CALL_MANIFESTS` includes the four profile manifests, so all Comtrade downloads share one daily budget.
+- **Step 1, complete (from the manifests):**
+
+  | Calls | Result |
+  |---|---|
+  | 18 own-report calls | 519 country-years: 438 with data, 81 without (22, 23, 36 in 2022–2024) |
+  | 81 partner-side calls | the 81 country-years without own reports, all `ok`, no splits needed |
+
+- **Profile `2022-2024_median_2026-11-30`**, approved by the owner and set in `config.R`:
+  - 3,460 rows: 173 countries, 346 country-flows, exactly 10 each, 427 distinct headings.
+  - Source by country-flow: 270 own reports, 40 partners' reports, 36 mixed.
+  - Median top-ten coverage: 67.5% of exports, 35.4% of imports.
+  - The mean-ranked list is kept as `data/comtrade_profiles_2022-2024_2026-11-30.csv`.
+- **Step 3 (monthly), started tonight in the background:** 1,548 own-report and 966 partner-report country-years, about 2,514 calls; 396 left in today's budget. Log: `data/comtrade_profile_run_2026-11-30.log`.
+- **Tests:** 336 expectations, 0 failures.
+
+**Why / decisions**
+- **Plan approved with the recommended defaults** (D-041): window 2022–2024; chapter 99 never ranks, gold and electricity do; the profile download runs before the next main refresh; partners' reports fill partial years.
+- **Median ranking (owner, "use the median"; D-041).** On the mean list, 109 of 3,460 entries had one year above 80% of their window total, and 26 traded in only one year. A heading absent in a year counts 0, so it needs trade in two of the three years to place. Against the mean, the median replaces 259 entries in 194 country-flows. Example: Nigeria's 8710 imports were $9.2 billion in 2023, against $56 million and $2 million in the other years.
+- **Shares stay on mean values**, so `cum_share` reads as coverage of average trade.
+- **The profile ID includes the ranking method**, so a median list can't be mistaken for a mean one; `build_profiles()` keeps the previous file whenever the ID changes.
+
+**What failed**
+- **The first median version split headings by description.** 226 headings have more than one description across years and reporters (HS-edition wording, capitalization). `complete()` keyed on code plus description, padding each wording with zeros. 38 headings traded in all three years dropped out, and 286 entries changed instead of 259. Fixed by keying on the code and taking the latest year's most common description; the spike test now covers a heading whose wording changes.
+- **Rebuilding the list without `.env`** stopped at sourcing: the download code checks the API key even when no call is made.
+
+**Open threads**
+- **Profile monthly download (Step 3):**
+  - tonight's batch is running; its results go in this entry once it finishes;
+  - then `source("run_comtrade_profiles.R")` once a day, about five more days (to around 2026-12-05);
+  - don't run `run_comtrade_update.R` on those days: one session at a time, and one shared budget;
+  - the main Comtrade refresh comes after the profile download (D-041 default).
+- **Profile build (not written):** monthly profile files → bronze and silver, with the top-ten partner and basket HHIs (D-042). The indicator guide doesn't cover profiles yet.
+- **Commit (owner):** the profile work: the three new files, `config.R`, `R/ingest_comtrade_download.R`, CLAUDE.md, README, DECISIONS, LOG.
+- **Owner review:** the index method change and net-weight kilograms (D-040).
+- **Data threads:**
+  - the wood codes disagree between the two files (4402, 4403, 4407);
+  - cashews (080130 split into 080131 and 080132 in HS2012);
+  - World totals not loaded (D-014); provisional months (D-013); estimated quantities (D-015); CIF/FOB by reporter (D-016); HS concordance (D-017); HS 2710 in the energy basket;
+  - the Morgan–Reinhardt 3-month smoothing; the USGS and Kimberley price checks (D-029); the hand-kept MPIA list; the GDP files' origin.
+- **Before any sale (D-037):** IMF permission, Pink Sheet terms, ViEWS terms, the IMF series from the IMF instead of FRED.
+- **Backups:** the owner may delete `data/georisk_backup_2026-11-30*.duckdb`.
+- **Housekeeping:** the `fix/comtrade-download` branches can be deleted.
+- **Moved out of this repo (D-040):** see the pipeline entry below.
+
+**Notes for picking this up**
+- **A new profile ID re-downloads everything:** each monthly country-year is keyed to the profile ID, so next year's review costs about 2,500 calls.
+- **Key headings on `cmd_code` only:** descriptions vary by year and reporter.
+- **Rscript processes 26592 and 21064** run `sandbox/rick/website/scripts/serve.R`; the other R processes are VS Code's R extension. None of them downloads.
+
+### Pipeline-only scope: cleanup, fixes, monthly Comtrade tables, unit-value index; live database rebuilt (committed in 6f9ae8a; D-040, D-042)
 
 **Task:** the owner narrowed the repo to the bronze → silver pipeline ("your goal is to create an efficient bronze to silver data pipeline"). The asks: move unused scripts to archive and check the rest work as planned; keep all non-Comtrade sources; build the annual Comtrade tables plus monthly versions; add a unit-value index for all kilogram subcategories; update the live database. Later the owner limited HHIs (D-042).
 

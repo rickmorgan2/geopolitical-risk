@@ -65,6 +65,27 @@ UV_MAX_DLN          <- log(5)
 UV_MIN_BASE_MONTHS  <- 3L
 UV_INDEX_BASE_YR    <- 2015L   # index = 100 on average in this year
 
+# -- Top-ten profiles (D-041) --------------------------------------------------
+# Each country's top ten imports and exports (HS4, all goods), fixed for a
+# window of years and reviewed yearly, then tracked monthly with every partner.
+# R/ingest_comtrade_profiles.R; run with run_comtrade_profiles.R.
+PROFILE_ANNUAL_DIR      <- "data/comtrade_profile_annual"   # self/ and mirror/ annual all-HS4 files
+PROFILE_ANNUAL_MANIFEST <- "data/comtrade_profile_annual_manifest.csv"         # own reports
+PROFILE_ANNUAL_MIRROR_MANIFEST <- "data/comtrade_profile_annual_mirror_manifest.csv"  # partners' reports
+PROFILES_CSV            <- "data/comtrade_profiles.csv"     # the top-ten list, for review
+PROFILE_CSV_DIR         <- "data/comtrade_profile_csv"      # monthly, own reports
+PROFILE_MANIFEST        <- "data/comtrade_profile_manifest.csv"
+PROFILE_MIRROR_DIR      <- "data/comtrade_profile_mirror"   # monthly, partners' reports
+PROFILE_MIRROR_MANIFEST <- "data/comtrade_profile_mirror_manifest.csv"
+PROFILE_WINDOW          <- 2022:2024    # years the top ten are ranked on
+PROFILE_TOP_N           <- 10L
+PROFILE_RANK_STAT       <- "median"     # rank on the median year, so a one-year spike can't
+                                        # place a heading (owner, 2026-11-30); "mean" also works
+PROFILE_EXCLUDE_RE      <- "^99"        # chapter 99 (confidential, not elsewhere specified) never ranks
+PROFILE_YEARS           <- BURN_IN_START_YR:as.integer(format(Sys.Date(), "%Y"))  # monthly series
+PROFILE_APPROVED_ID     <- "2022-2024_median_2026-11-30"  # owner approved 2026-11-30; the monthly
+                                          # download runs only for the profile_id in PROFILES_CSV that matches
+
 # -- API keys ------------------------------------------------------------------
 
 COMTRADE_API_KEY    <- Sys.getenv("COMTRADE_API_KEY")

@@ -28,11 +28,13 @@ geopolitical-risk/
 |-- config.R                    # all paths and parameters -- edit here first
 |-- run_pipeline.R              # bronze -> silver, end to end
 |-- run_comtrade_update.R       # Comtrade download, parquet build, prices, Comtrade tables
+|-- run_comtrade_profiles.R     # top-ten import and export profiles (download)
 |-- country_code_frame.csv      # the 174 countries covered, with iso3c keys
 |
 |-- R/
 |   |-- pipeline_helpers.R          # shared table writers
 |   |-- ingest_comtrade_download.R  # Comtrade API -> CSVs
+|   |-- ingest_comtrade_profiles.R  # top-ten profiles: annual data, profile list, monthly series
 |   |-- ingest_comtrade_build.R     # CSVs -> parquet: remainders, CIF/FOB, mirrored gaps
 |   |-- ingest_price_series.R       # prices and MUV deflator; enriches the parquet
 |   |-- deflator.R, pink_sheet.R, price_helpers.R   # helpers for the price step
@@ -106,6 +108,14 @@ source("run_comtrade_update.R")   # source once a day until the downloads are co
 ```
 
 It downloads one CSV per country-year to `data/comtrade_csv/` (and the extension codes to `data/comtrade_csv_ext/`), recording each outcome in a manifest, then builds the parquet, joins prices and writes the Comtrade bronze and silver tables. Downloads resume where they stopped and share one daily budget. `PREVIEW_ONLY <- TRUE` shows the plan without calling the API. For a full rebuild from the CSVs, set `FORCE_UPDATE <- TRUE` first.
+
+### Top-ten import and export profiles
+
+```r
+source("run_comtrade_profiles.R")   # source once a day until it reports nothing left
+```
+
+Each country's ten largest imports and exports (four-digit HS, all goods), ranked over `PROFILE_WINDOW` and tracked monthly with every partner. Step 1 downloads annual data and writes `data/comtrade_profiles.csv`; after review, set `PROFILE_APPROVED_ID` in `config.R` and the monthly download (Step 3) starts on the next run. It shares the daily call budget with the main Comtrade download.
 
 ### Full run, bronze to silver
 

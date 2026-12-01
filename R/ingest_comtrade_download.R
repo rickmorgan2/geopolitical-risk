@@ -172,7 +172,12 @@ CODE_SETS <- list(
 )
 
 # Every manifest that logs API calls: one daily budget covers them all
-CALL_MANIFESTS <- c(COMTRADE_MANIFEST, COMTRADE_EXT_MANIFEST, COMTRADE_WORLD_MANIFEST)
+CALL_MANIFESTS <- c(COMTRADE_MANIFEST, COMTRADE_EXT_MANIFEST, COMTRADE_WORLD_MANIFEST,
+                    # the top-ten profile downloads (D-041) share the same budget
+                    mget(c("PROFILE_ANNUAL_MANIFEST", "PROFILE_ANNUAL_MIRROR_MANIFEST",
+                           "PROFILE_MANIFEST", "PROFILE_MIRROR_MANIFEST"),
+                         envir = environment(), inherits = TRUE,
+                         ifnotfound = list(NULL, NULL, NULL, NULL)) |> unlist())
 
 with_code_set <- function(set, expr) {
   cfg <- CODE_SETS[[set]]

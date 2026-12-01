@@ -27,9 +27,11 @@ The tables and indicators are documented in `docs/indicator_guide.md` (local onl
 config.R                   all paths and parameters -- single source of truth; sources R/pipeline_helpers.R
 run_pipeline.R             bronze -> silver, end to end (step flags, PIPELINE_DB override)
 run_comtrade_update.R      Comtrade download -> parquet build -> prices -> Comtrade bronze and silver
+run_comtrade_profiles.R    top-ten import/export profiles (D-041): annual data -> profile list -> monthly series
 R/pipeline_helpers.R       write_bronze(), write_silver(), *_sql() versions, drop_tables()
 R/ingest_*.R               bronze: raw sources -> DuckDB bronze.* tables
   ingest_comtrade_download.R  Comtrade API -> data/comtrade_csv*/ (core, ext) + manifests
+  ingest_comtrade_profiles.R  top-ten profiles: annual all-HS4 data, data/comtrade_profiles.csv, monthly series with every partner
   ingest_comtrade_build.R     CSVs -> data/comtrade_parquet (remainders, CIF/FOB, mirroring; nominal values)
   ingest_price_series.R       prices in tiers (Pink Sheet, IMF via FRED, Comtrade unit values) and MUV deflation, joined into the parquet
   ingest_comtrade.R           parquet -> bronze Comtrade tables: annual, monthly twins, code-month base table
@@ -53,6 +55,10 @@ The DuckDB file is `data/georisk.duckdb` (`DB_PATH` in `config.R`), schemas `bro
   - Only one R session may download at a time: two runs overwrite each other's manifest.
   - The free tier allows 500 calls/day and 100k rows per call.
   - Never list partner countries in the request: URLs around 2,000 characters get HTTP 414. See D-003.
+- **Top-ten profiles (D-041):** `source("run_comtrade_profiles.R")` once a day; it shares the daily budget with the main download. Step 1 fetches annual all-heading data for `PROFILE_WINDOW`, Step 2 writes `data/comtrade_profiles.csv` for the owner to review, and Step 3 (monthly series, every partner) runs only once `PROFILE_APPROVED_ID` in `config.R` names the reviewed profile.
+  - Step 2 ranks on the median year (`PROFILE_RANK_STAT`) and never overwrites an existing list. To rebuild it without API calls: `readRenviron(".env")` (the download code stops on an empty key), source `config.R` and `R/ingest_comtrade_profiles.R`, then `build_profiles()`. A new profile ID makes every monthly country-year download again (about 2,500 calls).
+  - "Every reporter" requests leave the reporter list out of the URL (274 characters instead of 1,768). `AG4` (every four-digit heading) isn't in comtradr's code list, so it's swapped into the built request.
+  - Calls at the 100,000-row cap or HTTP 414 split by flow, then reporters, then codes, then periods.
 - **Comtrade build and prices:** `run_comtrade_update.R` runs the build steps once downloads are complete. For a full rebuild, set `FORCE_UPDATE <- TRUE` before sourcing it (about 34 minutes, no API calls).
   - Before a rebuild, refresh the Pink Sheet with `download_pink_sheet()` (source `config.R` and `R/pink_sheet.R`). The previous monthly file is kept for the precision splice.
   - Prices come from `price_source` in `data/comtrade_price_crosswalk.csv` (D-029). Codes marked `none`, and broad headings, count for exposure only. Manufactured codes (`manufactured` = 1: chips, magnets, arms, explosives) stay out of commodity totals, shares and baskets and have their own tables (D-032).

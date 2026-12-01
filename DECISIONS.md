@@ -530,7 +530,7 @@ Newest entries at the bottom. Reference them by ID (e.g. D-003) in code comments
 
 ## D-040 — This repo is the bronze → silver data pipeline
 - **Date:** 2026-11-30
-- **Status:** Accepted (owner). Carried out 2026-11-30, not yet committed.
+- **Status:** Accepted (owner). Carried out 2026-11-30, committed in 6f9ae8a.
 - **Context:** The owner split the project across teams. On 2026-11-30: the Shiny app "is for the design team"; "focus on the data pipeline, not the modeling. The modeling will be left for the modeling team"; "your goal is to create an efficient bronze to silver data pipeline." And: "Ignore what you think the modeling team needs."
 - **Decision:**
   - The repo covers ingest, bronze and silver only. The owner moved the app to `archive/shiny/`.
@@ -548,7 +548,7 @@ Newest entries at the bottom. Reference them by ID (e.g. D-003) in code comments
 
 ## D-041 — Track each country's own top five imports and exports, monthly and bilateral
 - **Date:** 2026-11-30
-- **Status:** Accepted (owner's design choices). Plan proposed 2026-11-30, awaiting approval; nothing downloaded beyond two test calls.
+- **Status:** Accepted (owner's design choices). Plan approved 2026-11-30 with the recommended defaults: window 2022–2024; chapter 99 never ranks, gold and electricity do; the profile download runs before the next main refresh; partners' reports fill partial years. Collection script written (`R/ingest_comtrade_profiles.R`, `run_comtrade_profiles.R`); Step 1 complete 2026-11-30 (99 calls, 0 errors). Ranking changed from the mean to the median year on 2026-11-30 (owner, "use the median"; `PROFILE_RANK_STAT`); profile `2022-2024_median_2026-11-30` built and approved by the owner the same day (`PROFILE_APPROVED_ID` in `config.R`). Monthly download (Step 3) started 2026-11-30, about 2,514 calls over six days. Not yet committed.
 - **Test calls (2026-11-30, owner-approved):**
   - All reporters against Bangladesh, annual 2023, `cmdCode=AG4`: the API accepts the all-HS4 aggregate (comtradr's code list lacks it; the request is built with comtradr and the code swapped in). 34,455 rows, 160 reporters, 1,196 headings, 18 s; URL 1,651 characters. From partners' reports, Bangladesh's top five exports (all garments: 6109, 6203, 6110, 6204, 6104) are 56.5% of its exports; its top five imports (2710, 2711, 5201, 7204, 5205) are 22.9% of its imports.
   - Germany, monthly 2024, every partner, 10 large headings (8703, 3004, 8708, 3002, 8411, 2711, 2709, 8542, 8471, 8517): 23,473 rows, 221 partners, 16 s, well under the 100,000-row cap.
@@ -561,7 +561,8 @@ Newest entries at the bottom. Reference them by ID (e.g. D-003) in code comments
   - Many countries don't report monthly data to Comtrade: 52 to 81 a year in 2019–2025 (core manifest), and 51 have no monthly self-reports at all in 2022–2025, including IRN, IRQ, VEN, LBY, DZA, ARE, RUS, ETH, BGD, LKA and NPL. Some of the recent gap is reporting lag.
 - **Decision (owner, 2026-11-30):**
   - Identify each country's **top ten imports and top ten exports** over all goods at **four-digit HS** (HS4). (Top five at first; changed to ten by the owner on 2026-11-30 after Bangladesh's top five imports came to only 22.9% of its imports.)
-  - The profile is **fixed and reviewed yearly**, set from a multi-year average so one odd year doesn't decide it.
+  - The profile is **fixed and reviewed yearly**, set from several years so one odd year doesn't decide it.
+  - **Rank on the median year** of the window, with a heading absent in a year counting 0 for it (owner, 2026-11-30, after a review of one-year spikes). With the 2022–2024 window a heading needs real trade in at least two of the three years to place. Against the mean, the median replaces 259 of 3,460 entries in 194 of 346 country-flows; Nigeria's imports, for example, lose 8710 (armored vehicles: $9.2 billion in 2023 against $56 million and $2 million in the other years) and 8481 (valves, falling from $976 million to $306 million; its median is below 8704's and 8711's). Shares and coverage are still reported on mean values.
   - **Keep the bilateral detail: every partner** ("I think that it is important to keep the bilateral nature of these data").
   - Countries that don't report get their figures from their partners' reports (mirror data), as the parquet build already does for the 224 codes; annual self-reports, IMF Direction of Trade Statistics and JODI-Oil serve as checks where they apply.
 - **Consequences:**
@@ -570,7 +571,7 @@ Newest entries at the bottom. Reference them by ID (e.g. D-003) in code comments
 
 ## D-042 — HHIs only for top-ten products, food and fertilizer
 - **Date:** 2026-11-30
-- **Status:** Accepted (owner). Removal carried out 2026-11-30, not yet committed; the top-ten HHIs come with the profile data (D-041).
+- **Status:** Accepted (owner). Removal carried out 2026-11-30, committed in 6f9ae8a; the top-ten HHIs come with the profile data (D-041), not yet built.
 - **Context:** The pipeline computed HHIs for every category and subcategory, cereals, energy, the Pink Sheet goods, manufactured groups, and commodity concentration in every group. The owner: "I think that we should only calculate hhi values based on a countries top 10 exports and imports, food, and fertilizer."
 - **Decision (owner's choices, 2026-11-30):**
   - **Top-ten products (D-041):** partner HHI per product (suppliers of each top-ten import, buyers of each top-ten export), plus one HHI of how concentrated the country's trade is across its top ten.
